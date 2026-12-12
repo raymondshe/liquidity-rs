@@ -1,0 +1,508 @@
+use std::{
+    fmt::Debug,
+    time::{Duration, Instant},
+};
+
+use nautilus_common::{actor::DataActor, timer::TimeEvent};
+use nautilus_core::DurationNanos;
+use nautilus_model::{
+    data::QuoteTick,
+    enums::{OrderSide, TimeInForce},
+    events::{OrderCanceled, OrderExpired, OrderFilled, OrderRejected},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
+    instruments::{Instrument, InstrumentAny},
+    orders::Order,
+    types::{Price, Quantity},
+};
+use nautilus_trading::{
+    nautilus_strategy,
+    strategy::{Strategy, StrategyConfig, StrategyCore},
+};
+use rust_decimal::Decimal;
+
+use crate::quoting::{
+    AccountSnapshot, DepthScales, QuoteConfig, QuoteDecision, QuoteTarget, compute_quotes,
+};
+
+const REQUOTE_TIMER: &str = "SPOT_MM_REQUOTE";
+
+#[derive(Clone, Debug)]
+pub struct SpotMarketMakerConfig {
+    pub base: StrategyConfig,
+    pub instrument_id: InstrumentId,
+    pub quote: QuoteConfig,
+    pub trading_enabled: bool,
+    pub requote_interval_ms: u64,
+    /// Fractional size variation applied to depth levels on each refresh.
+    pub depth_size_jitter: Decimal,
+    /// How often depth sizes are regenerated.
+    pub depth_refresh_ms: u64,
+}
+
+impl SpotMarketMakerConfig {
+    pub fn new(instrument_id: InstrumentId, quote: QuoteConfig, trading_enabled: bool) -> Self {
+        Self {
+            base: StrategyConfig {
+                strategy_id: Some(StrategyId::from("SPOT_MM-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            },
+            instrument_id,
+            quote,
+            trading_enabled,
+            requote_interval_ms: 500,
+            depth_size_jitter: Decimal::new(15, 2),
+            depth_refresh_ms: 4_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveOrder {
+    client_order_id: ClientOrderId,
+    price: Price,
+    quantity: Quantity,
+}
+
+/// Smoothly varies per-level sizes so the visible depth keeps changing.
+struct DepthMotion {
+    rng: u64,
+    last_refresh: Instant,
+    scales: DepthScales,
+}
+
+impl DepthMotion {
+    fn new(levels: usize) -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9E37_79B9_7F4A_7C15, |duration| {
+                duration.as_nanos() as u64 ^ u64::from(std::process::id()) << 32
+            })
+            .max(1);
+        Self {
+            rng: seed,
+            last_refresh: Instant::now(),
+            scales: DepthScales::identity(levels),
+        }
+    }
+
+    fn refresh_if_due(&mut self, levels: usize, jitter: Decimal, refresh_ms: u64) -> bool {
+        if self.last_refresh.elapsed() < Duration::from_millis(refresh_ms.max(1)) {
+            return false;
+        }
+        self.last_refresh = Instant::now();
+        self.regenerate(levels, jitter);
+        true
+    }
+
+    fn regenerate(&mut self, levels: usize, jitter: Decimal) {
+        self.scales = DepthScales {
+            bids: (0..levels).map(|_| self.scale(jitter)).collect(),
+            asks: (0..levels).map(|_| self.scale(jitter)).collect(),
+        };
+    }
+
+    fn scale(&mut self, jitter: Decimal) -> Decimal {
+        let sample = (self.next() % 2_001) as i64 - 1_000;
+        let offset = Decimal::from(sample) / Decimal::from(1_000);
+        (Decimal::ONE + jitter * offset).max(Decimal::new(5, 2))
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut value = self.rng;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        self.rng = value;
+        value
+    }
+}
+
+pub struct SpotMarketMaker {
+    core: StrategyCore,
+    config: SpotMarketMakerConfig,
+    instrument: Option<InstrumentAny>,
+    last_mid: Option<Decimal>,
+    last_decision: Option<QuoteDecision>,
+    halted: bool,
+    bid_orders: Vec<Option<ActiveOrder>>,
+    ask_orders: Vec<Option<ActiveOrder>>,
+    depth: DepthMotion,
+}
+
+impl SpotMarketMaker {
+    pub fn new(config: SpotMarketMakerConfig) -> Self {
+        let levels = config.quote.depth_levels.max(1);
+        Self {
+            core: StrategyCore::new(config.base.clone()),
+            config,
+            instrument: None,
+            last_mid: None,
+            last_decision: None,
+            halted: false,
+            bid_orders: vec![None; levels],
+            ask_orders: vec![None; levels],
+            depth: DepthMotion::new(levels),
+        }
+    }
+
+    fn levels(&self) -> usize {
+        self.config.quote.depth_levels.max(1)
+    }
+
+    fn remove_order(&mut self, client_order_id: ClientOrderId) {
+        for orders in [&mut self.bid_orders, &mut self.ask_orders] {
+            for slot in orders {
+                if slot.is_some_and(|order| order.client_order_id == client_order_id) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn active(&self, side: OrderSide, level: usize) -> Option<ActiveOrder> {
+        let orders = match side {
+            OrderSide::Buy => &self.bid_orders,
+            OrderSide::Sell => &self.ask_orders,
+        };
+        orders.get(level).copied().flatten()
+    }
+
+    fn set_active(&mut self, side: OrderSide, level: usize, order: Option<ActiveOrder>) {
+        let orders = match side {
+            OrderSide::Buy => &mut self.bid_orders,
+            OrderSide::Sell => &mut self.ask_orders,
+        };
+        if let Some(slot) = orders.get_mut(level) {
+            *slot = order;
+        }
+    }
+
+    fn requote(&mut self, mid: Option<Decimal>) -> anyhow::Result<()> {
+        if self.halted {
+            return Ok(());
+        }
+        if let Some(mid) = mid {
+            self.last_mid = Some(mid);
+        }
+        let instrument = self
+            .instrument
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("instrument is not resolved"))?;
+        let account = self.account_snapshot(&instrument)?;
+
+        let levels = self.levels();
+        self.depth.refresh_if_due(
+            levels,
+            self.config.depth_size_jitter,
+            self.config.depth_refresh_ms,
+        );
+        let decision = compute_quotes(
+            self.last_mid,
+            account,
+            &self.config.quote,
+            &self.depth.scales,
+        )?;
+
+        if self.last_decision.as_ref() != Some(&decision) {
+            log::info!(
+                "ladder: fair={} reservation={} bids={} asks={} trading_enabled={}",
+                decision.fair_price,
+                decision.reservation_price,
+                ladder_summary(&decision.bids),
+                ladder_summary(&decision.asks),
+                self.config.trading_enabled
+            );
+            self.last_decision = Some(decision.clone());
+        }
+        if !self.config.trading_enabled {
+            return Ok(());
+        }
+
+        self.reconcile_side(OrderSide::Buy, &decision.bids, &instrument)?;
+        self.reconcile_side(OrderSide::Sell, &decision.asks, &instrument)?;
+        Ok(())
+    }
+
+    fn account_snapshot(&self, instrument: &InstrumentAny) -> anyhow::Result<AccountSnapshot> {
+        let account_id = AccountId::from("MATCHENGINE-001");
+        let (free_base, free_quote) = {
+            let cache = self.cache();
+            let account = cache.account(&account_id);
+            let free_for = |currency| {
+                account
+                    .as_ref()
+                    .and_then(|account| account.balance(Some(currency)))
+                    .map_or(Decimal::ZERO, |balance| balance.free.as_decimal())
+            };
+            let free_base = instrument.base_currency().map_or_else(
+                || Ok(Decimal::ZERO),
+                |currency| Ok::<_, anyhow::Error>(free_for(currency)),
+            )?;
+            let free_quote = free_for(instrument.quote_currency());
+            (free_base, free_quote)
+        };
+        let net_position = self.portfolio().net_position(&self.config.instrument_id);
+        Ok(AccountSnapshot {
+            net_position,
+            free_base,
+            free_quote,
+        })
+    }
+
+    fn reconcile_side(
+        &mut self,
+        side: OrderSide,
+        targets: &[QuoteTarget],
+        instrument: &InstrumentAny,
+    ) -> anyhow::Result<()> {
+        for level in 0..self.levels() {
+            self.reconcile_level(side, level, targets.get(level).copied(), instrument)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_level(
+        &mut self,
+        side: OrderSide,
+        level: usize,
+        target: Option<QuoteTarget>,
+        instrument: &InstrumentAny,
+    ) -> anyhow::Result<()> {
+        let Some(current) = self.active(side, level) else {
+            return self.submit_level(side, level, target, instrument);
+        };
+
+        let state = {
+            let cache = self.cache();
+            cache.order(&current.client_order_id).map(|order| {
+                (
+                    order.is_closed(),
+                    order.is_pending_update() || order.is_pending_cancel(),
+                    order.venue_order_id().is_none(),
+                )
+            })
+        };
+        match state {
+            None | Some((true, _, _)) => {
+                self.set_active(side, level, None);
+                return self.submit_level(side, level, target, instrument);
+            }
+            Some((_, true, _)) | Some((_, _, true)) => return Ok(()),
+            Some((false, false, false)) => {}
+        }
+
+        match target {
+            Some(target) => {
+                let (price, quantity) = self.normalize(side, target, instrument)?;
+                if price != current.price || quantity != current.quantity {
+                    self.modify_order(
+                        current.client_order_id,
+                        Some(quantity),
+                        Some(price),
+                        None,
+                        None,
+                        None,
+                    )?;
+                    self.set_active(
+                        side,
+                        level,
+                        Some(ActiveOrder {
+                            client_order_id: current.client_order_id,
+                            price,
+                            quantity,
+                        }),
+                    );
+                }
+            }
+            None => {
+                self.cancel_order(current.client_order_id, None, None)?;
+                self.set_active(side, level, None);
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_level(
+        &mut self,
+        side: OrderSide,
+        level: usize,
+        target: Option<QuoteTarget>,
+        instrument: &InstrumentAny,
+    ) -> anyhow::Result<()> {
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let (price, quantity) = self.normalize(side, target, instrument)?;
+        let order = self.order().limit(
+            self.config.instrument_id,
+            side,
+            quantity,
+            price,
+            Some(TimeInForce::Gtc),
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let client_order_id = order.client_order_id();
+        self.submit_order(order, None, None, None)?;
+        self.set_active(
+            side,
+            level,
+            Some(ActiveOrder {
+                client_order_id,
+                price,
+                quantity,
+            }),
+        );
+        Ok(())
+    }
+
+    fn normalize(
+        &self,
+        side: OrderSide,
+        target: QuoteTarget,
+        instrument: &InstrumentAny,
+    ) -> anyhow::Result<(Price, Quantity)> {
+        let price = instrument
+            .next_price_from_decimal(side, target.price, 0)
+            .ok_or_else(|| anyhow::anyhow!("cannot normalize quote price"))?;
+        let quantity = Quantity::from_decimal_dp(target.quantity, instrument.size_precision())?;
+        Ok((price, quantity))
+    }
+}
+
+fn ladder_summary(levels: &[QuoteTarget]) -> String {
+    match (levels.first(), levels.last()) {
+        (Some(first), Some(last)) => format!(
+            "{}x{}..{}x{}",
+            first.quantity, first.price, last.quantity, last.price
+        ),
+        _ => "empty".to_string(),
+    }
+}
+
+nautilus_strategy!(SpotMarketMaker, {
+    fn on_order_rejected(&mut self, event: OrderRejected) {
+        log::warn!("order rejected {}: {}", event.client_order_id, event.reason);
+        self.remove_order(event.client_order_id);
+        if event.reason.as_str() == "target_closed" {
+            self.halted = true;
+            log::error!("venue target is close-only; halting market making");
+            if let Err(error) =
+                self.cancel_all_orders(self.config.instrument_id, None, None, true, None)
+            {
+                log::warn!("failed to cancel orders after target_closed: {error}");
+            }
+        }
+    }
+
+    fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        self.remove_order(event.client_order_id);
+    }
+
+    fn on_order_expired(&mut self, event: OrderExpired) {
+        self.remove_order(event.client_order_id);
+    }
+
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        let closed = self
+            .cache()
+            .order(&event.client_order_id)
+            .is_some_and(|order| order.is_closed());
+        if closed {
+            self.remove_order(event.client_order_id);
+        }
+    }
+});
+
+impl Debug for SpotMarketMaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpotMarketMaker")
+            .field("instrument_id", &self.config.instrument_id)
+            .field("trading_enabled", &self.config.trading_enabled)
+            .field("last_decision", &self.last_decision)
+            .finish()
+    }
+}
+
+impl DataActor for SpotMarketMaker {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let instrument_id = self.config.instrument_id;
+        self.instrument = Some(self.cache().try_instrument(&instrument_id)?);
+        self.subscribe_quotes(instrument_id, None, None);
+        self.clock().set_timer_ns(
+            REQUOTE_TIMER,
+            DurationNanos::from_millis(self.config.requote_interval_ms),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        self.requote(None)
+    }
+
+    fn on_stop(&mut self) -> anyhow::Result<()> {
+        self.clock().cancel_timer(REQUOTE_TIMER);
+        let instrument_id = self.config.instrument_id;
+        self.cancel_all_orders(instrument_id, None, None, true, None)?;
+        self.unsubscribe_quotes(instrument_id, None, None);
+        Ok(())
+    }
+
+    fn on_reset(&mut self) -> anyhow::Result<()> {
+        self.instrument = None;
+        self.last_mid = None;
+        self.last_decision = None;
+        self.halted = false;
+        self.bid_orders.fill(None);
+        self.ask_orders.fill(None);
+        self.depth = DepthMotion::new(self.levels());
+        Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        let mid = (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO;
+        self.requote(Some(mid))
+    }
+
+    fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
+        self.requote(self.last_mid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_ne;
+    use rust_decimal_macros::dec;
+
+    use super::*;
+
+    #[test]
+    fn depth_scales_stay_within_jitter_bounds() {
+        let mut motion = DepthMotion::new(4);
+        motion.regenerate(4, dec!(0.15));
+        for scale in motion.scales.bids.iter().chain(motion.scales.asks.iter()) {
+            assert!(*scale >= dec!(0.85), "scale {scale} below bound");
+            assert!(*scale <= dec!(1.15), "scale {scale} above bound");
+        }
+    }
+
+    #[test]
+    fn depth_scales_change_between_refreshes() {
+        let mut motion = DepthMotion::new(4);
+        motion.regenerate(4, dec!(0.15));
+        let first = motion.scales.clone();
+        motion.regenerate(4, dec!(0.15));
+        assert_ne!(first, motion.scales);
+    }
+}

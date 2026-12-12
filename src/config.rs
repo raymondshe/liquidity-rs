@@ -1,0 +1,136 @@
+use std::env;
+
+use anyhow::{Context, Result, bail};
+use rust_decimal::Decimal;
+
+#[derive(Clone, Debug)]
+pub struct VenueConfig {
+    pub rest_url: String,
+    pub ws_url: String,
+    pub target: String,
+    pub user_id: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MarketMakerConfig {
+    pub trading_enabled: bool,
+    pub order_size: Decimal,
+    pub max_position: Decimal,
+    pub half_spread: Decimal,
+    pub inventory_skew: Decimal,
+    pub fallback_fair_price: Option<Decimal>,
+    pub requote_interval_ms: u64,
+    pub depth_levels: usize,
+    pub level_step_bps: Decimal,
+    pub level_size_growth: Decimal,
+    pub depth_size_jitter: Decimal,
+    pub depth_refresh_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub venue: VenueConfig,
+    pub market_maker: MarketMakerConfig,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let rest_url = env_or("DEMO_REST_URL", "http://127.0.0.1:8080");
+        let ws_url = env_or("DEMO_WS_URL", "ws://127.0.0.1:8080/md/ws");
+        let target = env_or("DEMO_TARGET", "gbpusd");
+        let user_id = parse_env("DEMO_USER_ID", "1")?;
+        let order_size = parse_env("MM_ORDER_SIZE", "1")?;
+        let max_position = parse_env("MM_MAX_POSITION", "100")?;
+        let half_spread = parse_env("MM_HALF_SPREAD", "0.001")?;
+        let inventory_skew = parse_env("MM_INVENTORY_SKEW", "0.00001")?;
+        let depth_levels = parse_env("MM_DEPTH_LEVELS", "5")?;
+        let level_step_bps = parse_env("MM_DEPTH_STEP_BPS", "4")?;
+        let level_size_growth = parse_env("MM_DEPTH_SIZE_GROWTH", "1.35")?;
+        let depth_size_jitter = parse_env("MM_DEPTH_SIZE_JITTER", "0.15")?;
+        let depth_refresh_ms = parse_env("MM_DEPTH_REFRESH_MS", "4000")?;
+        if order_size <= Decimal::ZERO
+            || max_position < order_size
+            || half_spread <= Decimal::ZERO
+            || inventory_skew < Decimal::ZERO
+            || !(1..=20).contains(&depth_levels)
+            || level_step_bps <= Decimal::ZERO
+            || level_size_growth < Decimal::ONE
+            || depth_size_jitter < Decimal::ZERO
+            || depth_size_jitter >= Decimal::ONE
+            || depth_refresh_ms == 0
+        {
+            bail!("invalid market-maker limits");
+        }
+
+        Ok(Self {
+            venue: VenueConfig {
+                rest_url,
+                ws_url,
+                target,
+                user_id,
+            },
+            market_maker: MarketMakerConfig {
+                trading_enabled: parse_bool_env("MM_TRADING_ENABLED", false)?,
+                order_size,
+                max_position,
+                half_spread,
+                inventory_skew,
+                fallback_fair_price: optional_decimal_env("MM_FALLBACK_FAIR_PRICE")?,
+                requote_interval_ms: parse_env("MM_REQUOTE_INTERVAL_MS", "500")?,
+                depth_levels,
+                level_step_bps,
+                level_size_growth,
+                depth_size_jitter,
+                depth_refresh_ms,
+            },
+        })
+    }
+}
+
+fn env_or(name: &str, default: &str) -> String {
+    env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn parse_env<T>(name: &str, default: &str) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    env_or(name, default)
+        .parse()
+        .with_context(|| format!("invalid {name}"))
+}
+
+fn optional_decimal_env(name: &str) -> Result<Option<Decimal>> {
+    match env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(
+            value.parse().with_context(|| format!("invalid {name}"))?,
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
+    match env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => bail!("invalid {name}; expected true/false"),
+        },
+        Err(_) => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boolean_parser_accepts_common_forms() {
+        unsafe { env::set_var("MM_TEST_BOOL", "yes") };
+        assert!(parse_bool_env("MM_TEST_BOOL", false).unwrap());
+        unsafe { env::set_var("MM_TEST_BOOL", "off") };
+        assert!(!parse_bool_env("MM_TEST_BOOL", true).unwrap());
+        unsafe { env::remove_var("MM_TEST_BOOL") };
+    }
+}

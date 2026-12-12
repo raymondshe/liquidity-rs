@@ -1,0 +1,33 @@
+[package]
+name = "liquidity-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "NautilusTrader liquidity provider for matchengine spot, perpetual, and options markets"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+futures-util = "0.3"
+log = "0.4"
+nautilus-common = { version = "=0.69.0", features = ["live"] }
+nautilus-core = "=0.69.0"
+nautilus-live = { version = "=0.69.0", default-features = false, features = ["node"] }
+nautilus-model = { version = "=0.69.0", features = ["high-precision"] }
+nautilus-trading = "=0.69.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rust_decimal = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+nautilus-model = { version = "=0.69.0", features = ["test-support"] }
+pretty_assertions = "1"
+rust_decimal_macros = "1"
