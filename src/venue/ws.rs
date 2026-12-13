@@ -16,8 +16,27 @@ pub enum MarketDataEvent {
     Depth(DepthUpdate),
     Quote(BookTicker),
     Trade(TradeEvent),
+    MarkPrice(MarkPriceEvent),
     Resync(String),
     Disconnected(String),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MarkPriceEvent {
+    #[serde(rename = "E")]
+    pub event_time_ms: Option<u64>,
+    #[serde(rename = "s")]
+    pub symbol: String,
+    #[serde(rename = "p")]
+    pub mark_price: String,
+    #[serde(rename = "i")]
+    pub index_price: Option<String>,
+    #[serde(rename = "r")]
+    pub funding_rate: Option<String>,
+    #[serde(rename = "T")]
+    pub next_funding_ms: Option<u64>,
+    #[serde(default)]
+    pub healthy: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -43,6 +62,7 @@ pub struct TradeEvent {
 pub async fn run_market_data_stream(
     ws_url: String,
     target: String,
+    include_mark_price: bool,
     sender: mpsc::Sender<MarketDataEvent>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -54,13 +74,17 @@ pub async fn run_market_data_stream(
         match connect_async(&ws_url).await {
             Ok((mut socket, _)) => {
                 info!(url = %ws_url, "market-data WebSocket connected");
+                let mut params = vec![
+                    format!("{target}@bookTicker"),
+                    format!("{target}@depth@100ms"),
+                    format!("{target}@trade"),
+                ];
+                if include_mark_price {
+                    params.push(format!("{target}@markPrice@1s"));
+                }
                 let subscriptions = serde_json::json!({
                     "method": "SUBSCRIBE",
-                    "params": [
-                        format!("{target}@bookTicker"),
-                        format!("{target}@depth@100ms"),
-                        format!("{target}@trade"),
-                    ],
+                    "params": params,
                     "id": 1,
                 });
                 if let Err(error) = socket
@@ -155,6 +179,9 @@ pub fn parse_frame(text: &str) -> Result<Option<MarketDataEvent>> {
         Some("trade") => Ok(Some(MarketDataEvent::Trade(
             serde_json::from_value(payload.clone()).context("invalid trade")?,
         ))),
+        Some("markPriceUpdate") => Ok(Some(MarketDataEvent::MarkPrice(
+            serde_json::from_value(payload.clone()).context("invalid markPriceUpdate")?,
+        ))),
         Some("resync") => Ok(Some(MarketDataEvent::Resync(
             payload
                 .get("reason")
@@ -201,5 +228,22 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_mark_price_update() {
+        let event = parse_frame(
+            r#"{"stream":"btcusdt-perp@markPrice@1s","data":{"e":"markPriceUpdate","E":1797145395437,"s":"btcusdt-perp","p":"48378.68","i":"48401.46","r":"0.00001457","T":1797148800000,"healthy":true}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        match event {
+            MarketDataEvent::MarkPrice(mark) => {
+                assert_eq!(mark.symbol, "btcusdt-perp");
+                assert_eq!(mark.mark_price, "48378.68");
+                assert_eq!(mark.index_price.as_deref(), Some("48401.46"));
+            }
+            other => panic!("expected mark price, got {other:?}"),
+        }
     }
 }

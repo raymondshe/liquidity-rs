@@ -16,6 +16,14 @@ pub struct QuoteConfig {
     pub level_step_bps: Decimal,
     /// Size multiplier applied for each deeper level (>= 1).
     pub level_size_growth: Decimal,
+    /// Set for margin products (perpetuals): both sides may open a position
+    /// against quote collateral, so free base is not required to quote asks.
+    pub margin: Option<MarginConfig>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MarginConfig {
+    pub leverage: Decimal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +47,18 @@ pub struct AccountSnapshot {
     pub free_quote: Decimal,
 }
 
-/// Per-level size multipliers used to vary depth between refreshes.
+/// Per-level multipliers used to vary the depth between refreshes.
+///
+/// Sizes and gaps walk within a bounded band so the book evolves smoothly
+/// instead of jumping between unrelated ladders.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DepthScales {
     pub bids: Vec<Decimal>,
     pub asks: Vec<Decimal>,
+    /// Spacing multiplier for the gap between level `level - 1` and `level`.
+    /// Index 0 is unused (the best quote sits at the half-spread).
+    pub bid_gaps: Vec<Decimal>,
+    pub ask_gaps: Vec<Decimal>,
 }
 
 impl DepthScales {
@@ -51,6 +66,8 @@ impl DepthScales {
         Self {
             bids: vec![Decimal::ONE; levels],
             asks: vec![Decimal::ONE; levels],
+            bid_gaps: vec![Decimal::ONE; levels],
+            ask_gaps: vec![Decimal::ONE; levels],
         }
     }
 
@@ -60,6 +77,14 @@ impl DepthScales {
 
     fn ask(&self, level: usize) -> Decimal {
         self.asks.get(level).copied().unwrap_or(Decimal::ONE)
+    }
+
+    fn bid_gap(&self, level: usize) -> Decimal {
+        self.bid_gaps.get(level).copied().unwrap_or(Decimal::ONE)
+    }
+
+    fn ask_gap(&self, level: usize) -> Decimal {
+        self.ask_gaps.get(level).copied().unwrap_or(Decimal::ONE)
     }
 }
 
@@ -85,6 +110,9 @@ pub fn compute_quotes(
         || config.depth_levels == 0
         || config.level_step_bps <= Decimal::ZERO
         || config.level_size_growth < Decimal::ONE
+        || config
+            .margin
+            .is_some_and(|margin| margin.leverage <= Decimal::ZERO)
     {
         return Err(QuoteError::NonPositiveInput);
     }
@@ -95,11 +123,18 @@ pub fn compute_quotes(
 
     let mut bid_levels = Vec::with_capacity(levels);
     let mut ask_levels = Vec::with_capacity(levels);
+    let mut bid_offset = config.half_spread;
+    let mut ask_offset = config.half_spread;
     let mut size = config.order_size;
     for level in 0..levels {
-        let offset = config.half_spread + step * Decimal::from(level);
-        let bid_price = floor_to_tick(reservation_price - offset, config.tick);
-        let ask_price = ceil_to_tick(reservation_price + offset, config.tick);
+        if level > 0 {
+            // The best quote keeps the configured half-spread; deeper gaps
+            // vary so the ladder does not look perfectly geometric.
+            bid_offset += (step * scales.bid_gap(level)).max(config.tick);
+            ask_offset += (step * scales.ask_gap(level)).max(config.tick);
+        }
+        let bid_price = floor_to_tick(reservation_price - bid_offset, config.tick);
+        let ask_price = ceil_to_tick(reservation_price + ask_offset, config.tick);
         if bid_price > Decimal::ZERO {
             bid_levels.push((bid_price, size * scales.bid(level)));
         }
@@ -109,17 +144,26 @@ pub fn compute_quotes(
 
     let bid_capacity = (config.max_position - account.net_position).max(Decimal::ZERO);
     let ask_capacity = (config.max_position + account.net_position).max(Decimal::ZERO);
+    let (bid_affordable, ask_affordable) = match config.margin {
+        // Perpetual: both sides are opened against quote collateral, so size
+        // the ladder from buying power rather than free base inventory.
+        Some(margin) => {
+            let buying_power = account.free_quote * margin.leverage;
+            (buying_power, buying_power / fair_price)
+        }
+        None => (account.free_quote, account.free_base),
+    };
     cap_ladder(
         &mut bid_levels,
         bid_capacity,
-        account.free_quote,
+        bid_affordable,
         config.lot,
         true,
     );
     cap_ladder(
         &mut ask_levels,
         ask_capacity,
-        account.free_base,
+        ask_affordable,
         config.lot,
         false,
     );
@@ -228,6 +272,7 @@ mod tests {
             depth_levels: 4,
             level_step_bps: dec!(5),
             level_size_growth: dec!(1.5),
+            margin: None,
         }
     }
 
@@ -299,6 +344,80 @@ mod tests {
         let decision = compute_quotes(None, account(), &config(), &depth_scales).unwrap();
         assert_eq!(decision.bids[1].quantity, dec!(7.5));
         assert_eq!(decision.asks[1].quantity, dec!(30));
+    }
+
+    #[test]
+    fn depth_gaps_widen_levels_without_moving_the_best_quote() {
+        let mut depth_scales = scales();
+        depth_scales.bid_gaps[1] = dec!(2);
+        depth_scales.ask_gaps[1] = dec!(0.5);
+        depth_scales.bid_gaps[2] = dec!(0.5);
+        depth_scales.ask_gaps[2] = dec!(2);
+        let decision = compute_quotes(None, account(), &config(), &depth_scales).unwrap();
+
+        assert_eq!(decision.bids[0].price, dec!(1.29900));
+        assert_eq!(decision.asks[0].price, dec!(1.30100));
+        // Level 1 move is doubled on the bid, halved on the ask.
+        assert_eq!(decision.bids[1].price, dec!(1.29770));
+        assert_eq!(decision.asks[1].price, dec!(1.30133));
+
+        let bids: Vec<_> = decision.bids.iter().map(|level| level.price).collect();
+        let asks: Vec<_> = decision.asks.iter().map(|level| level.price).collect();
+        assert!(bids.windows(2).all(|pair| pair[0] > pair[1]));
+        assert!(asks.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn margin_account_quotes_both_sides_without_base_inventory() {
+        let mut config = config();
+        config.margin = Some(MarginConfig { leverage: dec!(10) });
+        let decision = compute_quotes(
+            None,
+            AccountSnapshot {
+                net_position: dec!(0),
+                free_base: dec!(0),
+                free_quote: dec!(100_000),
+            },
+            &config,
+            &scales(),
+        )
+        .unwrap();
+        assert_eq!(decision.bids.len(), 4);
+        assert_eq!(decision.asks.len(), 4);
+    }
+
+    #[test]
+    fn margin_buying_power_caps_the_ladder() {
+        let mut config = config();
+        config.margin = Some(MarginConfig { leverage: dec!(2) });
+        config.max_position = dec!(10);
+        let decision = compute_quotes(
+            None,
+            AccountSnapshot {
+                net_position: dec!(0),
+                free_base: dec!(0),
+                free_quote: dec!(100),
+            },
+            &config,
+            &scales(),
+        )
+        .unwrap();
+        // 100 USDT at 2x buys 200 / 1.3 = 153 base units; position cap is 10.
+        let total_bid: Decimal = decision.bids.iter().map(|level| level.quantity).sum();
+        assert!(total_bid <= dec!(10));
+        assert_eq!(decision.asks.len(), 4);
+    }
+
+    #[test]
+    fn degenerate_gaps_never_produce_duplicate_levels() {
+        let mut depth_scales = scales();
+        depth_scales.bid_gaps.fill(dec!(0.01));
+        depth_scales.ask_gaps.fill(dec!(0.01));
+        let decision = compute_quotes(None, account(), &config(), &depth_scales).unwrap();
+        let bids: Vec<_> = decision.bids.iter().map(|level| level.price).collect();
+        let asks: Vec<_> = decision.asks.iter().map(|level| level.price).collect();
+        assert!(bids.windows(2).all(|pair| pair[0] > pair[1]));
+        assert!(asks.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

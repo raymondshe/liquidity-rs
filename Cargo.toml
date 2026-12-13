@@ -9,6 +9,7 @@ description = "NautilusTrader liquidity provider for matchengine spot, perpetual
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+env_logger = "0.11"
 futures-util = "0.3"
 log = "0.4"
 nautilus-common = { version = "=0.69.0", features = ["live"] }

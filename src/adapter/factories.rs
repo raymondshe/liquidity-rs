@@ -73,7 +73,11 @@ impl ExecutionClientFactory for DemoExecutionClientFactory {
             *MATCHENGINE_VENUE,
             OmsType::Netting,
             config.account_id,
-            AccountType::Cash,
+            if config.perpetual {
+                AccountType::Margin
+            } else {
+                AccountType::Cash
+            },
             None,
             cache,
         );

@@ -32,11 +32,18 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::{MATCHENGINE_VENUE, config::DemoClientConfig, instrument::instrument_from_config};
-use crate::venue::{
-    book::{BookTicker, LocalBook},
-    http::DemoHttpClient,
-    ws::{MarketDataEvent, TradeEvent, run_market_data_stream},
+use super::{
+    MATCHENGINE_VENUE,
+    config::DemoClientConfig,
+    instrument::{instrument_from_config, is_perpetual},
+};
+use crate::{
+    reference::ReferencePrice,
+    venue::{
+        book::{BookTicker, LocalBook},
+        http::DemoHttpClient,
+        ws::{MarketDataEvent, TradeEvent, run_market_data_stream},
+    },
 };
 
 #[derive(Debug, Default)]
@@ -165,8 +172,11 @@ impl DataClient for DemoDataClient {
         let instrument = instrument_from_config(
             &state.symbol.config,
             &self.config.venue.target,
+            &state.product,
             self.clock.borrow().timestamp_ns(),
         )?;
+        let perpetual = is_perpetual(&state.product);
+        let reference_price = self.config.reference_price.clone();
         let sender = self.sender.clone().unwrap_or_else(get_data_event_sender);
         let instrument_id = instrument.id();
         let price_precision = instrument.price_precision();
@@ -184,6 +194,7 @@ impl DataClient for DemoDataClient {
         let stream = tokio::spawn(run_market_data_stream(
             self.config.venue.ws_url.clone(),
             self.config.venue.target.clone(),
+            perpetual,
             event_tx,
             shutdown_rx,
         ));
@@ -192,6 +203,7 @@ impl DataClient for DemoDataClient {
             sender,
             Arc::clone(&self.state),
             self.config.venue.target.clone(),
+            reference_price,
         ));
         self.shutdown = Some(shutdown_tx);
         self.stream_task = Some(stream);
@@ -259,6 +271,7 @@ async fn process_market_data(
     sender: EventSender<DataEvent>,
     state: Arc<Mutex<DataState>>,
     target: String,
+    reference_price: ReferencePrice,
 ) {
     while let Some(event) = receiver.recv().await {
         match event {
@@ -300,14 +313,27 @@ async fn process_market_data(
                     break;
                 }
             }
+            MarketDataEvent::MarkPrice(mark) => {
+                if mark.healthy == Some(false) {
+                    log::warn!("venue mark price is unhealthy for {target}");
+                    reference_price.clear();
+                    continue;
+                }
+                match mark.mark_price.parse::<Decimal>() {
+                    Ok(price) if price > Decimal::ZERO => reference_price.set(price),
+                    _ => log::warn!("invalid mark price for {target}: {}", mark.mark_price),
+                }
+            }
             MarketDataEvent::Resync(reason) => {
                 log::warn!("venue requested depth resync: {reason}");
+                reference_price.clear();
                 let mut state = state.lock().expect("data state poisoned");
                 state.book = LocalBook::new();
                 state.last_quote = None;
             }
             MarketDataEvent::Disconnected(reason) => {
                 log::warn!("market data disconnected: {reason}");
+                reference_price.clear();
                 let mut state = state.lock().expect("data state poisoned");
                 state.book = LocalBook::new();
                 state.last_quote = None;

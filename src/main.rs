@@ -1,18 +1,25 @@
-use anyhow::{Context, Result, bail};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
 use log::LevelFilter;
 use nautilus_common::{enums::Environment, logging::logger::LoggerConfig};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_live::node::LiveNode;
-use nautilus_model::{identifiers::TraderId, instruments::Instrument};
+use nautilus_model::{
+    identifiers::{StrategyId, TraderId},
+    instruments::Instrument,
+};
+use rust_decimal::Decimal;
 
 use liquidity_rs::{
     adapter::{
         config::DemoClientConfig,
         factories::{DemoDataClientFactory, DemoExecutionClientFactory},
-        instrument::instrument_from_config,
+        instrument::{instrument_from_config, is_perpetual},
     },
     config::Config,
-    quoting::QuoteConfig,
+    quoting::{MarginConfig, QuoteConfig},
+    reference::ReferencePrice,
     strategy::{SpotMarketMaker, SpotMarketMakerConfig},
     venue::http::DemoHttpClient,
 };
@@ -26,27 +33,41 @@ async fn main() -> Result<()> {
         config.venue.user_id,
     )?;
     let state = bootstrap.state(20).await?;
+    let perpetual = is_perpetual(&state.product);
+    let reference_price = ReferencePrice::new(Duration::from_secs(15));
     let ts_init = get_atomic_clock_realtime().get_time_ns();
-    let instrument = instrument_from_config(&state.symbol.config, &config.venue.target, ts_init)?;
+    let instrument = instrument_from_config(
+        &state.symbol.config,
+        &config.venue.target,
+        &state.product,
+        ts_init,
+    )?;
     let instrument_id = instrument.id();
 
+    let venue_mark = state
+        .perp
+        .as_ref()
+        .and_then(|perp| perp.fair_price())
+        .and_then(|price| price.parse::<Decimal>().ok());
+    if let Some(mark) = venue_mark {
+        reference_price.set(mark);
+    }
     let fallback_fair_price = match config.market_maker.fallback_fair_price {
         Some(price) => Some(price),
-        None => state
-            .book
-            .last_trade_price
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .context("invalid last_trade_price")?
-            .or_else(|| {
+        None => venue_mark.or_else(|| {
+            let last_trade = state
+                .book
+                .last_trade_price
+                .as_deref()
+                .and_then(|price| price.parse::<Decimal>().ok());
+            last_trade.or_else(|| {
                 let bid = state
                     .book
                     .depth
                     .bids
                     .first()?
                     .price
-                    .parse::<rust_decimal::Decimal>()
+                    .parse::<Decimal>()
                     .ok()?;
                 let ask = state
                     .book
@@ -54,14 +75,19 @@ async fn main() -> Result<()> {
                     .asks
                     .first()?
                     .price
-                    .parse::<rust_decimal::Decimal>()
+                    .parse::<Decimal>()
                     .ok()?;
-                Some((bid + ask) / rust_decimal::Decimal::TWO)
-            }),
+                Some((bid + ask) / Decimal::TWO)
+            })
+        }),
     };
     let Some(fallback_fair_price) = fallback_fair_price else {
         bail!("no fallback fair price available; set MM_FALLBACK_FAIR_PRICE")
     };
+
+    if config.market_maker.trading_enabled && config.market_maker.cancel_stale_on_start {
+        cancel_stale_orders(&bootstrap).await;
+    }
 
     let quote = QuoteConfig {
         tick: state.symbol.config.price_tick.parse()?,
@@ -74,15 +100,26 @@ async fn main() -> Result<()> {
         depth_levels: config.market_maker.depth_levels,
         level_step_bps: config.market_maker.level_step_bps,
         level_size_growth: config.market_maker.level_size_growth,
+        margin: perpetual.then_some(MarginConfig {
+            leverage: Decimal::from(10),
+        }),
     };
     let mut strategy_config =
         SpotMarketMakerConfig::new(instrument_id, quote, config.market_maker.trading_enabled);
     strategy_config.requote_interval_ms = config.market_maker.requote_interval_ms;
     strategy_config.depth_size_jitter = config.market_maker.depth_size_jitter;
     strategy_config.depth_refresh_ms = config.market_maker.depth_refresh_ms;
+    if perpetual {
+        strategy_config.base.strategy_id = Some(StrategyId::from("PERP_MM-001"));
+        strategy_config.reference_price = Some(reference_price.clone());
+    }
 
-    let client_config =
-        DemoClientConfig::new(config.venue.clone(), config.market_maker.trading_enabled);
+    let mut client_config = DemoClientConfig::new(
+        config.venue.clone(),
+        config.market_maker.trading_enabled,
+        perpetual,
+    );
+    client_config.reference_price = reference_price;
     let stdout_level = std::env::var("LIQUIDITY_LOG_LEVEL")
         .ok()
         .and_then(|level| level.parse().ok())
@@ -110,9 +147,10 @@ async fn main() -> Result<()> {
         .build()?;
 
     log::info!(
-        "starting {} on {}: order_size={} max_position={} fallback={} trading_enabled={}",
+        "starting {} on {} ({}): order_size={} max_position={} fallback={} trading_enabled={}",
         instrument_id,
         config.venue.target,
+        state.product,
         config.market_maker.order_size,
         config.market_maker.max_position,
         fallback_fair_price,
@@ -121,4 +159,85 @@ async fn main() -> Result<()> {
     node.add_strategy(SpotMarketMaker::new(strategy_config))?;
     node.run().await?;
     Ok(())
+}
+
+/// Cancels resting orders left behind by a previous process before quoting
+/// starts. Without this a restart would stack a second ladder on the book.
+///
+/// Runs before `LiveNode` initializes logging, so it reports on stderr.
+async fn cancel_stale_orders(client: &DemoHttpClient) {
+    for attempt in 0..4 {
+        let state = match client.state(20).await {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("unable to inspect stale orders: {error}");
+                return;
+            }
+        };
+        if state.orders.items.is_empty() {
+            if attempt > 0 {
+                eprintln!("stale orders cleared; starting quotes");
+            }
+            return;
+        }
+        eprintln!(
+            "cancelling {} stale resting orders before startup",
+            state.orders.items.len()
+        );
+        let mut intents = Vec::new();
+        for desk_order in &state.orders.items {
+            let order = &desk_order.order;
+            let client_request_id = format!(
+                "mm-startup-cancel-{}-{}",
+                order.sequence,
+                get_atomic_clock_realtime().get_time_ns()
+            );
+            match client
+                .cancel(&order.side, &order.price, order.sequence, client_request_id)
+                .await
+            {
+                Ok(response) => {
+                    if let Some(reason) = response.rejection_reason() {
+                        eprintln!("startup cancel for {} rejected: {reason}", order.sequence);
+                    } else if let Some(intent_id) = response.intent_id {
+                        intents.push(intent_id);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("startup cancel for {} failed: {error}", order.sequence);
+                }
+            }
+        }
+        for intent_id in intents {
+            for _ in 0..50 {
+                match client.order_intent(&intent_id).await {
+                    Ok(intent)
+                        if matches!(intent.state.as_str(), "cancelled" | "canceled")
+                            || intent.cancel.as_deref() == Some("done") =>
+                    {
+                        break;
+                    }
+                    Ok(intent)
+                        if matches!(
+                            intent.cancel.as_deref(),
+                            Some("rejected" | "failed" | "error")
+                        ) =>
+                    {
+                        eprintln!(
+                            "startup cancel intent {intent_id} rejected: {:?}",
+                            intent.cancel
+                        );
+                        break;
+                    }
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    Err(error) => {
+                        eprintln!("unable to poll startup cancel intent {intent_id}: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    eprintln!("warning: stale orders remain after four cancel rounds");
 }

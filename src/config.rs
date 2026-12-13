@@ -25,6 +25,8 @@ pub struct MarketMakerConfig {
     pub level_size_growth: Decimal,
     pub depth_size_jitter: Decimal,
     pub depth_refresh_ms: u64,
+    /// Cancel any resting orders for this user before quoting starts.
+    pub cancel_stale_on_start: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +84,7 @@ impl Config {
                 level_size_growth,
                 depth_size_jitter,
                 depth_refresh_ms,
+                cancel_stale_on_start: parse_bool_env("MM_CANCEL_STALE_ON_START", true)?,
             },
         })
     }

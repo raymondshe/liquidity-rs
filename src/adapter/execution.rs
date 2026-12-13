@@ -1,7 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, bail};
@@ -58,6 +58,8 @@ struct OrderContext {
 struct ExecutionState {
     orders: HashMap<ClientOrderId, OrderContext>,
     sequences: HashMap<u64, ClientOrderId>,
+    /// Engine sequences confirmed by an `amended` venue event.
+    applied_amends: HashSet<u64>,
     cursor: Option<EventId>,
     last_account_json: Option<String>,
     base_currency: Option<Currency>,
@@ -89,11 +91,16 @@ impl DemoExecutionClient {
             &config.venue.target,
             config.venue.user_id,
         )?;
+        let account_type = if config.perpetual {
+            AccountType::Margin
+        } else {
+            AccountType::Cash
+        };
         let emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
             core.trader_id,
             core.account_id,
-            AccountType::Cash,
+            account_type,
             None,
         );
         Ok(Self {
@@ -260,7 +267,7 @@ impl DemoExecutionClient {
                 {
                     context.intent_id = Some(intent_id.to_string());
                 }
-                match wait_for_intent(&http, intent_id, IntentOperation::Submit).await {
+                match wait_for_intent(&http, intent_id, IntentOperation::Submit, None).await {
                     Ok(intent) => Some(intent),
                     Err(error) => {
                         log::warn!("unable to poll submit intent {intent_id}: {error}");
@@ -302,16 +309,20 @@ impl DemoExecutionClient {
         causation_id: UUID4,
     ) -> Result<()> {
         let client_order_id = order.client_order_id();
-        let (pending_amend, amend_intent_id) = {
+        let (pending_amend, amend_intent_id, current_sequence) = {
             let state = state.lock().expect("execution state poisoned");
             let context = state.orders.get(&client_order_id);
             (
                 context.is_some_and(|context| context.pending_amend),
                 context.and_then(|context| context.amend_intent_id.clone()),
+                context
+                    .and_then(|context| context.venue_order_id)
+                    .and_then(|id| id.as_str().parse().ok()),
             )
         };
         if pending_amend && let Some(intent_id) = amend_intent_id {
-            let _ = wait_for_intent(&http, &intent_id, IntentOperation::Amend).await;
+            let _ =
+                wait_for_intent(&http, &intent_id, IntentOperation::Amend, current_sequence).await;
         }
         let (side, price, latest_venue_order_id) = {
             let state = state.lock().expect("execution state poisoned");
@@ -340,6 +351,11 @@ impl DemoExecutionClient {
             .await
         {
             Ok(response) => response,
+            Err(VenueError::Api { message, .. }) if missing_ledger_intent(&message) => {
+                forget_vanished_order(&state, &emitter, &order, venue_order_id, &message);
+                schedule_orphan_cleanup(http.clone(), Arc::clone(&state), &side, &price);
+                return Ok(());
+            }
             Err(VenueError::Api { message, .. }) => {
                 emitter.emit_order_cancel_rejected(
                     &order,
@@ -359,17 +375,22 @@ impl DemoExecutionClient {
         if let Some(reason) = response.rejection_reason()
             && !response.is_pending()
         {
-            emitter.emit_order_cancel_rejected(
-                &order,
-                Some(venue_order_id),
-                &reason,
-                get_atomic_clock_realtime().get_time_ns(),
-                Some(causation_id),
-            );
+            if missing_ledger_intent(&reason) {
+                forget_vanished_order(&state, &emitter, &order, venue_order_id, &reason);
+                schedule_orphan_cleanup(http.clone(), Arc::clone(&state), &side, &price);
+            } else {
+                emitter.emit_order_cancel_rejected(
+                    &order,
+                    Some(venue_order_id),
+                    &reason,
+                    get_atomic_clock_realtime().get_time_ns(),
+                    Some(causation_id),
+                );
+            }
             return Ok(());
         }
         if let Some(intent_id) = response.intent_id.as_deref() {
-            match wait_for_intent(&http, intent_id, IntentOperation::Cancel).await {
+            match wait_for_intent(&http, intent_id, IntentOperation::Cancel, None).await {
                 Ok(intent) if intent.state == "cancelled" || intent.state == "canceled" => {
                     let order = state
                         .lock()
@@ -511,6 +532,7 @@ impl ExecutionClient for DemoExecutionClient {
             self.http.clone(),
             self.emitter.clone(),
             Arc::clone(&self.state),
+            self.config.trading_enabled,
             shutdown_rx,
         )));
         self.shutdown = Some(shutdown_tx);
@@ -633,10 +655,11 @@ impl ExecutionClient for DemoExecutionClient {
                         let Some(intent_id) = context.intent_id.as_deref() else {
                             continue;
                         };
-                        let sequence = wait_for_intent(&http, intent_id, IntentOperation::Submit)
-                            .await
-                            .ok()
-                            .and_then(|intent| intent.engine_sequence);
+                        let sequence =
+                            wait_for_intent(&http, intent_id, IntentOperation::Submit, None)
+                                .await
+                                .ok()
+                                .and_then(|intent| intent.engine_sequence);
                         let Some(sequence) = sequence else {
                             continue;
                         };
@@ -646,7 +669,13 @@ impl ExecutionClient for DemoExecutionClient {
                 if context.pending_amend
                     && let Some(intent_id) = context.amend_intent_id.as_deref()
                 {
-                    let _ = wait_for_intent(&http, intent_id, IntentOperation::Amend).await;
+                    let _ = wait_for_intent(
+                        &http,
+                        intent_id,
+                        IntentOperation::Amend,
+                        venue_order_id.as_str().parse().ok(),
+                    )
+                    .await;
                 }
                 let (price, latest_venue_order_id) = {
                     let state = state.lock().expect("execution state poisoned");
@@ -682,7 +711,7 @@ impl ExecutionClient for DemoExecutionClient {
                         }
                         let cancelled = match response.intent_id.as_deref() {
                             Some(intent_id) => {
-                                wait_for_intent(&http, intent_id, IntentOperation::Cancel)
+                                wait_for_intent(&http, intent_id, IntentOperation::Cancel, None)
                                     .await
                                     .map(|intent| {
                                         matches!(intent.state.as_str(), "cancelled" | "canceled")
@@ -755,6 +784,17 @@ impl ExecutionClient for DemoExecutionClient {
                 .map(|context| context.current_price)
                 .or_else(|| order.price().map(|price| price.as_decimal()))
                 .unwrap_or_default();
+            // The venue assigns a fresh engine sequence on every accepted
+            // amend; always target the latest one rather than the sequence
+            // captured in the original command.
+            let latest_venue_order_id = {
+                let state = state.lock().expect("execution state poisoned");
+                state
+                    .orders
+                    .get(&cmd.client_order_id)
+                    .and_then(|context| context.venue_order_id)
+                    .unwrap_or(venue_order_id)
+            };
             if let Some(context) = state
                 .lock()
                 .expect("execution state poisoned")
@@ -768,7 +808,7 @@ impl ExecutionClient for DemoExecutionClient {
                 .amend(
                     order_side_name(order.order_side())?,
                     &current_price.to_string(),
-                    venue_order_id.as_str().parse()?,
+                    latest_venue_order_id.as_str().parse()?,
                     cmd.price.map(|price| price.as_decimal().to_string()),
                     cmd.quantity
                         .map(|quantity| quantity.as_decimal().to_string()),
@@ -776,9 +816,11 @@ impl ExecutionClient for DemoExecutionClient {
                 )
                 .await;
             let pending_intent_id = match &response {
-                Ok(response) if !response.is_pending() && response.rejection_reason().is_none() => {
-                    response.intent_id.clone()
-                }
+                // The venue may answer `202 pending_amend`; the intent ID is
+                // still valid and must be polled until the amend completes,
+                // because the resting order only gets its new engine
+                // sequence at that point.
+                Ok(response) if response.rejection_reason().is_none() => response.intent_id.clone(),
                 _ => None,
             };
             if let Some(intent_id) = pending_intent_id.as_deref() {
@@ -788,11 +830,52 @@ impl ExecutionClient for DemoExecutionClient {
                 }
             }
             let intent = match pending_intent_id.as_deref() {
-                Some(intent_id) => wait_for_intent(&http, intent_id, IntentOperation::Amend)
-                    .await
-                    .ok(),
+                Some(intent_id) => {
+                    let previous_sequence = latest_venue_order_id.as_str().parse().ok();
+                    wait_for_intent(&http, intent_id, IntentOperation::Amend, previous_sequence)
+                        .await
+                        .ok()
+                }
                 None => None,
             };
+            let requested_price = cmd
+                .price
+                .unwrap_or_else(|| Price::from(current_price.to_string().as_str()));
+            let mut resolved_sequence = None;
+            if let Some(intent) = &intent
+                && intent.amend.is_none()
+                && !matches!(intent.state.as_str(), "rejected" | "failed" | "error")
+                && let Some(expected) = intent.engine_sequence
+            {
+                // The perpetual ledger reports the replacement sequence as
+                // soon as the intent is recorded, before the engine applies
+                // it. Wait for the `amended` event so the next amend targets
+                // a sequence the engine already knows.
+                let applied = wait_for_amend_event(&state, expected, Duration::from_secs(2)).await;
+                if !applied {
+                    // The engine occasionally assigns a different sequence
+                    // than the intent reported. Resolve the live sequence from
+                    // the venue book instead of guessing.
+                    resolved_sequence = resolve_venue_sequence(
+                        &http,
+                        order_side_name(order.order_side())?,
+                        requested_price,
+                        expected,
+                    )
+                    .await;
+                    if resolved_sequence.is_none() {
+                        log::warn!(
+                            "amend for {} reported sequence {expected} without a venue event",
+                            cmd.client_order_id
+                        );
+                    }
+                }
+                state
+                    .lock()
+                    .expect("execution state poisoned")
+                    .applied_amends
+                    .remove(&expected);
+            }
             if let Some(context) = state
                 .lock()
                 .expect("execution state poisoned")
@@ -807,20 +890,40 @@ impl ExecutionClient for DemoExecutionClient {
                     if let Some(reason) = response.rejection_reason()
                         && !response.is_pending()
                     {
-                        emitter.emit_order_modify_rejected(
-                            &order,
-                            Some(venue_order_id),
-                            &reason,
-                            get_atomic_clock_realtime().get_time_ns(),
-                            Some(cmd.command_id),
-                        );
+                        if missing_ledger_intent(&reason) {
+                            // The venue no longer knows this order (typically a
+                            // ledger reset). Close it locally so the strategy
+                            // submits a fresh one instead of retrying forever.
+                            forget_vanished_order(
+                                &state,
+                                &emitter,
+                                &order,
+                                latest_venue_order_id,
+                                &reason,
+                            );
+                            schedule_orphan_cleanup(
+                                http.clone(),
+                                Arc::clone(&state),
+                                order_side_name(order.order_side())?,
+                                &requested_price.to_string(),
+                            );
+                        } else {
+                            emitter.emit_order_modify_rejected(
+                                &order,
+                                Some(venue_order_id),
+                                &reason,
+                                get_atomic_clock_realtime().get_time_ns(),
+                                Some(cmd.command_id),
+                            );
+                        }
                         return Ok(());
                     }
                     if let Some(intent) = &intent
-                        && matches!(
-                            intent.amend.as_deref(),
-                            Some("rejected" | "failed" | "error")
-                        )
+                        && (matches!(intent.state.as_str(), "rejected" | "failed" | "error")
+                            || matches!(
+                                intent.amend.as_deref(),
+                                Some("rejected" | "failed" | "error")
+                            ))
                     {
                         emitter.emit_order_modify_rejected(
                             &order,
@@ -831,14 +934,11 @@ impl ExecutionClient for DemoExecutionClient {
                         );
                         return Ok(());
                     }
-                    let new_sequence = intent
-                        .as_ref()
-                        .and_then(|intent| intent.engine_sequence)
+                    let new_sequence = resolved_sequence
+                        .or_else(|| intent.as_ref().and_then(|intent| intent.engine_sequence))
                         .or(response.sequence)
                         .unwrap_or(venue_order_id.as_str().parse()?);
-                    let new_price = cmd
-                        .price
-                        .unwrap_or_else(|| Price::from(current_price.to_string().as_str()));
+                    let new_price = requested_price;
                     let new_quantity = cmd.quantity.unwrap_or_else(|| order.quantity());
                     let new_venue_id = VenueOrderId::from(new_sequence.to_string());
                     {
@@ -847,8 +947,11 @@ impl ExecutionClient for DemoExecutionClient {
                             context.current_price = new_price.as_decimal();
                             context.current_quantity = new_quantity.as_decimal();
                             context.venue_order_id = Some(new_venue_id);
-                            state.sequences.insert(new_sequence, cmd.client_order_id);
                         }
+                        state
+                            .sequences
+                            .retain(|_, mapped| *mapped != cmd.client_order_id);
+                        state.sequences.insert(new_sequence, cmd.client_order_id);
                     }
                     emitter.emit_order_updated(
                         &order,
@@ -858,6 +961,21 @@ impl ExecutionClient for DemoExecutionClient {
                         None,
                         None,
                         get_atomic_clock_realtime().get_time_ns(),
+                    );
+                }
+                Err(VenueError::Api { message, .. }) if missing_ledger_intent(&message) => {
+                    forget_vanished_order(
+                        &state,
+                        &emitter,
+                        &order,
+                        latest_venue_order_id,
+                        &message,
+                    );
+                    schedule_orphan_cleanup(
+                        http.clone(),
+                        Arc::clone(&state),
+                        order_side_name(order.order_side())?,
+                        &requested_price.to_string(),
                     );
                 }
                 Err(VenueError::Api { message, .. }) => emitter.emit_order_modify_rejected(
@@ -1085,7 +1203,11 @@ enum IntentOperation {
     Amend,
 }
 
-fn intent_complete(intent: &OrderIntentResponse, operation: IntentOperation) -> bool {
+fn intent_complete(
+    intent: &OrderIntentResponse,
+    operation: IntentOperation,
+    previous_sequence: Option<u64>,
+) -> bool {
     let operation_error = match operation {
         IntentOperation::Submit => matches!(
             intent.submit.as_deref(),
@@ -1111,18 +1233,154 @@ fn intent_complete(intent: &OrderIntentResponse, operation: IntentOperation) -> 
             matches!(intent.state.as_str(), "cancelled" | "canceled")
                 || intent.cancel.as_deref() == Some("done")
         }
-        IntentOperation::Amend => intent.amend.as_deref() == Some("done"),
+        IntentOperation::Amend => {
+            // Spot reports `amend: done`; the perpetual ledger leaves `amend`
+            // null and instead assigns a fresh engine sequence once the
+            // replacement order is bound.
+            intent.amend.as_deref() == Some("done")
+                || (intent.amend.is_none()
+                    && intent.amend_pending == Some(false)
+                    && intent
+                        .engine_sequence
+                        .is_some_and(|sequence| Some(sequence) != previous_sequence))
+        }
     }
+}
+
+fn missing_ledger_intent(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("no ledger intent")
+        || reason.contains("no perp order")
+        || reason.contains("no spot order")
+        || reason.contains("no options order")
+}
+
+/// Best-effort cleanup for a side/price level where the venue forgot an
+/// order: if the replacement has not landed yet, a leftover order may still
+/// rest there under a sequence we no longer track. Only untracked sequences
+/// are cancelled, so a freshly resubmitted order is never touched.
+fn schedule_orphan_cleanup(http: DemoHttpClient, state: SharedState, side: &str, price: &str) {
+    let side = side.to_string();
+    let Ok(price_value) = price.parse::<Decimal>() else {
+        return;
+    };
+    tokio::spawn(async move {
+        // Wait for the replacement to become tracked at this level before
+        // removing anything, so the fresh order can never be cancelled.
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let Ok(venue_state) = http.state(10).await else {
+                continue;
+            };
+            let tracked: HashSet<String> = {
+                let state = state.lock().expect("execution state poisoned");
+                state
+                    .orders
+                    .values()
+                    .filter_map(|context| context.venue_order_id)
+                    .map(|venue_order_id| venue_order_id.to_string())
+                    .collect()
+            };
+            let at_level: Vec<_> = venue_state
+                .orders
+                .items
+                .iter()
+                .map(|desk_order| &desk_order.order)
+                .filter(|order| {
+                    order.side == side
+                        && order
+                            .price
+                            .parse::<Decimal>()
+                            .is_ok_and(|candidate| candidate == price_value)
+                })
+                .collect();
+            if at_level.is_empty() {
+                return;
+            }
+            let tracked_present = at_level
+                .iter()
+                .any(|order| tracked.contains(&order.sequence.to_string()));
+            if !tracked_present {
+                // Replacement has not landed yet; retry.
+                continue;
+            }
+            // The venue may have applied an amend at a neighbouring price.
+            // User 1 is dedicated to this bot, so remove untracked orders on
+            // the same side within 0.5% of the affected level.
+            let tolerance = price_value * Decimal::new(5, 3);
+            let orphans: Vec<_> = venue_state
+                .orders
+                .items
+                .iter()
+                .map(|desk_order| &desk_order.order)
+                .filter(|order| order.side == side)
+                .filter(|order| !tracked.contains(&order.sequence.to_string()))
+                .filter(|order| {
+                    order
+                        .price
+                        .parse::<Decimal>()
+                        .is_ok_and(|candidate| (candidate - price_value).abs() <= tolerance)
+                })
+                .collect();
+            if orphans.is_empty() {
+                return;
+            }
+            for order in orphans {
+                log::warn!(
+                    "cancelling orphaned venue order {} {} {}",
+                    order.sequence,
+                    order.side,
+                    order.price
+                );
+                let _ = http
+                    .cancel(
+                        &order.side,
+                        &order.price,
+                        order.sequence,
+                        format!("mm-orphan-{}", order.sequence),
+                    )
+                    .await;
+            }
+            return;
+        }
+    });
+}
+
+/// The venue no longer knows this order (typically after a ledger reset).
+/// Close it locally so the strategy replaces it instead of retrying forever.
+fn forget_vanished_order(
+    state: &SharedState,
+    emitter: &ExecutionEventEmitter,
+    order: &OrderAny,
+    venue_order_id: VenueOrderId,
+    reason: &str,
+) {
+    let client_order_id = order.client_order_id();
+    log::warn!("venue forgot order {client_order_id} ({reason}); closing it locally");
+    let removed = {
+        let mut state = state.lock().expect("execution state poisoned");
+        state
+            .sequences
+            .retain(|_, mapped| *mapped != client_order_id);
+        state.orders.remove(&client_order_id)
+    };
+    let order = removed.map_or_else(|| order.clone(), |context| context.order);
+    emitter.emit_order_canceled(
+        &order,
+        Some(venue_order_id),
+        get_atomic_clock_realtime().get_time_ns(),
+    );
 }
 
 async fn wait_for_intent(
     http: &DemoHttpClient,
     intent_id: &str,
     operation: IntentOperation,
+    previous_sequence: Option<u64>,
 ) -> Result<OrderIntentResponse> {
     for _ in 0..300 {
         let intent = http.order_intent(intent_id).await?;
-        if intent_complete(&intent, operation) {
+        if intent_complete(&intent, operation, previous_sequence) {
             return Ok(intent);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1130,22 +1388,84 @@ async fn wait_for_intent(
     bail!("intent {intent_id} did not complete within 30 seconds")
 }
 
+async fn wait_for_amend_event(state: &SharedState, sequence: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if state
+            .lock()
+            .expect("execution state poisoned")
+            .applied_amends
+            .contains(&sequence)
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Finds the live engine sequence for an order at `side`/`price` when the
+/// amend event has not arrived. Prefers the expected sequence, otherwise the
+/// newest order resting at that price.
+async fn resolve_venue_sequence(
+    http: &DemoHttpClient,
+    side: &str,
+    price: Price,
+    expected: u64,
+) -> Option<u64> {
+    let target = price.as_decimal();
+    for _ in 0..10 {
+        if let Ok(state) = http.state(20).await {
+            let sequences: Vec<u64> = state
+                .orders
+                .items
+                .iter()
+                .filter(|desk_order| desk_order.order.side == side)
+                .filter(|desk_order| {
+                    desk_order
+                        .order
+                        .price
+                        .parse::<Decimal>()
+                        .is_ok_and(|candidate| candidate == target)
+                })
+                .map(|desk_order| desk_order.order.sequence)
+                .collect();
+            if sequences.contains(&expected) {
+                return Some(expected);
+            }
+            if let Some(newest) = sequences.into_iter().max() {
+                return Some(newest);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
 async fn poll_execution_state(
     http: DemoHttpClient,
     emitter: ExecutionEventEmitter,
     state: SharedState,
+    sweep_orphans: bool,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut event_interval = tokio::time::interval(Duration::from_millis(250));
     let mut account_interval = tokio::time::interval(Duration::from_secs(1));
+    let mut orphan_interval = tokio::time::interval(Duration::from_secs(30));
     event_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     account_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    orphan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_ok() && *shutdown.borrow() {
                     return;
+                }
+            }
+            _ = orphan_interval.tick(), if sweep_orphans => {
+                if let Err(error) = sweep_untracked_orders(http.clone(), Arc::clone(&state)).await {
+                    log::debug!("orphan sweep failed: {error}");
                 }
             }
             _ = account_interval.tick() => {
@@ -1180,6 +1500,52 @@ async fn poll_execution_state(
             }
         }
     }
+}
+
+async fn sweep_untracked_orders(http: DemoHttpClient, state: SharedState) -> Result<()> {
+    let venue_state = http.state(50).await?;
+    let tracked: HashSet<u64> = {
+        let state = state.lock().expect("execution state poisoned");
+        state.sequences.keys().copied().collect()
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let mut cancelled = 0;
+    for desk_order in venue_state.orders.items {
+        let order = &desk_order.order;
+        if tracked.contains(&order.sequence) {
+            continue;
+        }
+        let Some(timestamp) = order.timestamp else {
+            continue;
+        };
+        if now_ms.saturating_sub(timestamp) < 10_000 {
+            continue;
+        }
+        log::warn!(
+            "cancelling untracked venue order {} {} {}",
+            order.sequence,
+            order.side,
+            order.price
+        );
+        if http
+            .cancel(
+                &order.side,
+                &order.price,
+                order.sequence,
+                format!("mm-orphan-{}", order.sequence),
+            )
+            .await
+            .is_ok()
+        {
+            cancelled += 1;
+        }
+    }
+    if cancelled > 0 {
+        log::warn!("orphan sweep cancelled {cancelled} untracked venue orders");
+    }
+    Ok(())
 }
 
 enum ExecutionAction {
@@ -1231,6 +1597,9 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
             let Some(sequence) = event.order_sequence else {
                 return;
             };
+            if event.kind == "amended" {
+                state.applied_amends.insert(sequence);
+            }
             let Some(client_order_id) = state.sequences.get(&sequence).copied() else {
                 return;
             };
@@ -1476,6 +1845,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_ledger_intent_is_detected_case_insensitively() {
+        assert!(missing_ledger_intent(
+            "no ledger intent for engine sequence 22137"
+        ));
+        assert!(missing_ledger_intent(
+            "No Ledger Intent for engine sequence 1"
+        ));
+        assert!(!missing_ledger_intent("target_closed"));
+        assert!(!missing_ledger_intent("insufficient balance"));
+    }
+
+    #[test]
     fn account_balances_preserve_free_and_locked_values() {
         let balances = account_balances(&AssetsResponse {
             enforced: true,
@@ -1565,12 +1946,49 @@ mod tests {
         };
         assert!(!intent_complete(
             &intent("open", "pending"),
-            IntentOperation::Submit
+            IntentOperation::Submit,
+            None
         ));
         assert!(intent_complete(
             &intent("open", "done"),
-            IntentOperation::Submit
+            IntentOperation::Submit,
+            None
         ));
+    }
+
+    #[test]
+    fn perp_amend_completes_when_the_engine_sequence_changes() {
+        let intent = |sequence: u64, amend_pending: bool| OrderIntentResponse {
+            intent_id: "intent-1".into(),
+            state: "open".into(),
+            engine_sequence: Some(sequence),
+            cancel_pending: Some(false),
+            amend_pending: Some(amend_pending),
+            submit: Some("done".into()),
+            cancel: None,
+            amend: None,
+        };
+        assert!(!intent_complete(
+            &intent(211, false),
+            IntentOperation::Amend,
+            Some(211)
+        ));
+        assert!(!intent_complete(
+            &intent(212, true),
+            IntentOperation::Amend,
+            Some(211)
+        ));
+        assert!(intent_complete(
+            &intent(212, false),
+            IntentOperation::Amend,
+            Some(211)
+        ));
+    }
+
+    #[test]
+    fn missing_ledger_intent_covers_perp_orders() {
+        assert!(missing_ledger_intent("no perp order for sequence 200"));
+        assert!(missing_ledger_intent("no spot order for sequence 7"));
     }
 
     #[test]

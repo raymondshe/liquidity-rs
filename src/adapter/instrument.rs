@@ -2,16 +2,27 @@ use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol},
-    instruments::{CurrencyPair, InstrumentAny},
+    instruments::{CryptoPerpetual, CurrencyPair, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
+use rust_decimal::Decimal;
 
 use super::MATCHENGINE_VENUE;
 use crate::venue::model::SymbolConfig;
 
+/// Initial and maintenance margin for the demo perpetual (10x / 20x).
+fn perp_margin_init() -> Decimal {
+    Decimal::new(10, 2)
+}
+
+fn perp_margin_maint() -> Decimal {
+    Decimal::new(5, 2)
+}
+
 pub fn instrument_from_config(
     config: &SymbolConfig,
     target: &str,
+    product: &str,
     ts_init: UnixNanos,
 ) -> Result<InstrumentAny> {
     let price_tick = config.price_tick.parse::<rust_decimal::Decimal>()?;
@@ -24,11 +35,39 @@ pub fn instrument_from_config(
     );
 
     let size_precision = decimal_places(&config.base_lot);
-    let symbol = format!("{}{}", config.base_asset.code, config.quote_asset.code);
-    let instrument_id = InstrumentId::from(format!("{symbol}.{}", *MATCHENGINE_VENUE));
     let base_currency = Currency::from(config.base_asset.code.as_str());
     let quote_currency = Currency::from(config.quote_asset.code.as_str());
 
+    if is_perpetual(product) {
+        let symbol = format!("{}{}-PERP", config.base_asset.code, config.quote_asset.code);
+        let instrument = CryptoPerpetual::builder()
+            .instrument_id(InstrumentId::from(format!(
+                "{symbol}.{}",
+                *MATCHENGINE_VENUE
+            )))
+            .raw_symbol(Symbol::from(target))
+            .base_currency(base_currency)
+            .quote_currency(quote_currency)
+            .settlement_currency(quote_currency)
+            .is_inverse(false)
+            .price_precision(config.price_decimals as u8)
+            .size_precision(size_precision as u8)
+            .price_increment(Price::from(config.price_tick.as_str()))
+            .size_increment(Quantity::from(config.base_lot.as_str()))
+            .multiplier(Quantity::from(1))
+            .lot_size(Quantity::from(config.base_lot.as_str()))
+            .min_quantity(Quantity::from(config.base_lot.as_str()))
+            .margin_init(perp_margin_init())
+            .margin_maint(perp_margin_maint())
+            .ts_event(ts_init)
+            .ts_init(ts_init)
+            .build()
+            .context("invalid matchengine perpetual instrument")?;
+        return Ok(InstrumentAny::CryptoPerpetual(instrument));
+    }
+
+    let symbol = format!("{}{}", config.base_asset.code, config.quote_asset.code);
+    let instrument_id = InstrumentId::from(format!("{symbol}.{}", *MATCHENGINE_VENUE));
     let instrument = CurrencyPair::builder()
         .instrument_id(instrument_id)
         .raw_symbol(Symbol::from(target))
@@ -49,6 +88,10 @@ pub fn instrument_from_config(
     Ok(InstrumentAny::CurrencyPair(instrument))
 }
 
+pub fn is_perpetual(product: &str) -> bool {
+    product.eq_ignore_ascii_case("perpetual")
+}
+
 fn decimal_places(value: &str) -> u32 {
     value.split_once('.').map_or(0, |(_, decimals)| {
         decimals.trim_end_matches('0').len() as u32
@@ -62,9 +105,8 @@ mod tests {
     use super::*;
     use crate::venue::model::Asset;
 
-    #[test]
-    fn builds_gbpusd_spot_instrument() {
-        let config = SymbolConfig {
+    fn spot_config() -> SymbolConfig {
+        SymbolConfig {
             symbol_id: 1,
             base_asset: Asset {
                 code: "GBP".into(),
@@ -81,12 +123,56 @@ mod tests {
             base_lot: "0.01".into(),
             fee_asset_policy: "received".into(),
             stp: Some("off".into()),
-        };
-        let instrument = instrument_from_config(&config, "gbpusd", UnixNanos::from(1)).unwrap();
+        }
+    }
+
+    fn perp_config() -> SymbolConfig {
+        SymbolConfig {
+            symbol_id: 2,
+            base_asset: Asset {
+                code: "BTC".into(),
+                class: "crypto".into(),
+                decimals: 8,
+            },
+            quote_asset: Asset {
+                code: "USDT".into(),
+                class: "stablecoin".into(),
+                decimals: 6,
+            },
+            price_decimals: 2,
+            price_tick: "0.01".into(),
+            base_lot: "0.0001".into(),
+            fee_asset_policy: "quote".into(),
+            stp: Some("cancel_resting".into()),
+        }
+    }
+
+    #[test]
+    fn builds_gbpusd_spot_instrument() {
+        let instrument =
+            instrument_from_config(&spot_config(), "gbpusd", "spot", UnixNanos::from(1)).unwrap();
         assert_eq!(instrument.id().to_string(), "GBPUSD.MATCHENGINE");
         assert_eq!(instrument.price_precision(), 5);
         assert_eq!(instrument.size_precision(), 2);
         assert_eq!(instrument.price_increment().to_string(), "0.00001");
         assert_eq!(instrument.size_increment().to_string(), "0.01");
+    }
+
+    #[test]
+    fn builds_btcusdt_perpetual_instrument() {
+        let instrument = instrument_from_config(
+            &perp_config(),
+            "btcusdt-perp",
+            "perpetual",
+            UnixNanos::from(1),
+        )
+        .unwrap();
+        assert!(matches!(instrument, InstrumentAny::CryptoPerpetual(_)));
+        assert_eq!(instrument.id().to_string(), "BTCUSDT-PERP.MATCHENGINE");
+        assert_eq!(instrument.price_precision(), 2);
+        assert_eq!(instrument.size_precision(), 4);
+        assert_eq!(instrument.price_increment().to_string(), "0.01");
+        assert_eq!(instrument.size_increment().to_string(), "0.0001");
+        assert_eq!(instrument.multiplier().to_string(), "1");
     }
 }

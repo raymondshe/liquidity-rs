@@ -27,9 +27,44 @@ pub struct SymbolView {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StateResponse {
+    #[serde(default)]
+    pub product: String,
     pub symbol: SymbolView,
     pub book: BookView,
     pub orders: OrdersView,
+    #[serde(default)]
+    pub perp: Option<PerpView>,
+}
+
+/// Perpetual-only account, mark and position view returned by the demo API.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PerpView {
+    #[serde(default)]
+    pub mark: Option<PerpMark>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PerpMark {
+    pub index: String,
+    pub mark: String,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+impl PerpView {
+    /// Venue mark price, falling back to the index price.
+    pub fn fair_price(&self) -> Option<String> {
+        self.mark
+            .as_ref()
+            .map(|mark| {
+                if mark.mark.is_empty() {
+                    mark.index.clone()
+                } else {
+                    mark.mark.clone()
+                }
+            })
+            .filter(|price| !price.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

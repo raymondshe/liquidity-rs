@@ -25,11 +25,19 @@
 - `target_closed` is a terminal venue condition: the strategy cancels outstanding orders and halts instead of repeatedly resubmitting.
 - Stop cancels strategy orders but never flattens inventory automatically.
 - HTTP 4xx is an explicit rejection; timeout/5xx is unresolved. Never convert an ambiguous outcome into a rejected order.
+- `no ledger intent for engine sequence N` means the venue ledger was reset and the order is gone. The adapter closes it locally, the strategy resubmits, and a leftover venue order at the same side/price is cancelled once its replacement is tracked.
+- `symbol.locked` in the demo state is not an order gate; orders still rest while it reports `true`.
+- The BTC/USDT perpetual is target `btcusdt-perp` (tick `0.01`, lot `0.0001`). Fair value comes from the `@markPrice@1s` stream; the venue rejects limits outside ±500 bps of mark.
+- Perp amends report an intermediate ledger sequence; the adapter waits for the `amended` event (or resolves the sequence from venue state) before the next amend.
+- The repo's `perp-sim.py` also trades user 1 on `btcusdt-perp`; stop it before running this bot.
 - Order-book delta/depth subscriptions and perpetual/options adapters are future work. The current strategy uses quote ticks derived from validated depth and `bookTicker`.
 
 ## Structure
 - `src/adapter/`: Nautilus factories, instrument mapping, live data/execution clients.
 - `src/venue/`: exact-decimal DTOs, REST/WS protocols, local depth synchronization.
 - `src/quoting.rs`: pure ladder construction, position/balance caps, and unit tests.
-- `src/strategy.rs`: multi-level post-only depth ladder, amend-in-place, inventory skew, periodic size refresh, cancel-on-stop.
+- `src/strategy.rs`: multi-level post-only depth ladder, amend-in-place, inventory skew, bounded random walk over depth sizes/gaps, cancel-on-stop.
+- `src/reference.rs`: shared mark price for perpetual fair value, with a 15s staleness bound.
+- `src/options/`: standalone QQQ options market maker (chain discovery, mark-driven quoting, margin budget, native options order API).
+- `src/bin/options_mm.rs`: options engine entry point.
 - `src/main.rs`: environment bootstrap and `LiveNode` wiring.

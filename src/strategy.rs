@@ -20,8 +20,11 @@ use nautilus_trading::{
 };
 use rust_decimal::Decimal;
 
-use crate::quoting::{
-    AccountSnapshot, DepthScales, QuoteConfig, QuoteDecision, QuoteTarget, compute_quotes,
+use crate::{
+    quoting::{
+        AccountSnapshot, DepthScales, QuoteConfig, QuoteDecision, QuoteTarget, compute_quotes,
+    },
+    reference::ReferencePrice,
 };
 
 const REQUOTE_TIMER: &str = "SPOT_MM_REQUOTE";
@@ -37,6 +40,9 @@ pub struct SpotMarketMakerConfig {
     pub depth_size_jitter: Decimal,
     /// How often depth sizes are regenerated.
     pub depth_refresh_ms: u64,
+    /// Mark-price reference for perpetual markets. When present it replaces
+    /// the local book mid as fair value.
+    pub reference_price: Option<ReferencePrice>,
 }
 
 impl SpotMarketMakerConfig {
@@ -53,6 +59,7 @@ impl SpotMarketMakerConfig {
             requote_interval_ms: 500,
             depth_size_jitter: Decimal::new(15, 2),
             depth_refresh_ms: 4_000,
+            reference_price: None,
         }
     }
 }
@@ -60,8 +67,6 @@ impl SpotMarketMakerConfig {
 #[derive(Clone, Copy, Debug)]
 struct ActiveOrder {
     client_order_id: ClientOrderId,
-    price: Price,
-    quantity: Quantity,
 }
 
 /// Smoothly varies per-level sizes so the visible depth keeps changing.
@@ -72,40 +77,68 @@ struct DepthMotion {
 }
 
 impl DepthMotion {
-    fn new(levels: usize) -> Self {
+    fn new(levels: usize, band: Decimal) -> Self {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9E37_79B9_7F4A_7C15, |duration| {
                 duration.as_nanos() as u64 ^ u64::from(std::process::id()) << 32
             })
             .max(1);
-        Self {
+        let mut motion = Self {
             rng: seed,
             last_refresh: Instant::now(),
             scales: DepthScales::identity(levels),
-        }
+        };
+        motion.randomize(levels, band);
+        motion
     }
 
-    fn refresh_if_due(&mut self, levels: usize, jitter: Decimal, refresh_ms: u64) -> bool {
+    fn refresh_if_due(&mut self, levels: usize, band: Decimal, refresh_ms: u64) -> bool {
         if self.last_refresh.elapsed() < Duration::from_millis(refresh_ms.max(1)) {
             return false;
         }
         self.last_refresh = Instant::now();
-        self.regenerate(levels, jitter);
+        self.regenerate(levels, band);
         true
     }
 
-    fn regenerate(&mut self, levels: usize, jitter: Decimal) {
+    /// Draws the whole ladder once so the initial book is already varied.
+    fn randomize(&mut self, levels: usize, band: Decimal) {
+        let draw = |motion: &mut Self| Decimal::ONE + band * motion.bipolar();
         self.scales = DepthScales {
-            bids: (0..levels).map(|_| self.scale(jitter)).collect(),
-            asks: (0..levels).map(|_| self.scale(jitter)).collect(),
+            bids: (0..levels).map(|_| draw(self)).collect(),
+            asks: (0..levels).map(|_| draw(self)).collect(),
+            bid_gaps: (0..levels).map(|_| draw(self)).collect(),
+            ask_gaps: (0..levels).map(|_| draw(self)).collect(),
         };
     }
 
-    fn scale(&mut self, jitter: Decimal) -> Decimal {
+    /// Nudges each multiplier along a bounded random walk, so sizes and
+    /// level spacing drift gradually instead of jumping.
+    fn regenerate(&mut self, levels: usize, band: Decimal) {
+        if self.scales.bids.len() != levels {
+            self.scales = DepthScales::identity(levels);
+        }
+        let mut scales = std::mem::take(&mut self.scales);
+        let step = band / Decimal::from(5);
+        for values in [
+            &mut scales.bids,
+            &mut scales.asks,
+            &mut scales.bid_gaps,
+            &mut scales.ask_gaps,
+        ] {
+            for value in values.iter_mut() {
+                let drift = *value + step * self.bipolar();
+                *value = drift.clamp(Decimal::ONE - band, Decimal::ONE + band);
+            }
+        }
+        self.scales = scales;
+    }
+
+    /// Uniform sample in `[-1, 1)`.
+    fn bipolar(&mut self) -> Decimal {
         let sample = (self.next() % 2_001) as i64 - 1_000;
-        let offset = Decimal::from(sample) / Decimal::from(1_000);
-        (Decimal::ONE + jitter * offset).max(Decimal::new(5, 2))
+        Decimal::from(sample) / Decimal::from(1_000)
     }
 
     fn next(&mut self) -> u64 {
@@ -133,6 +166,7 @@ pub struct SpotMarketMaker {
 impl SpotMarketMaker {
     pub fn new(config: SpotMarketMakerConfig) -> Self {
         let levels = config.quote.depth_levels.max(1);
+        let depth = DepthMotion::new(levels, config.depth_size_jitter);
         Self {
             core: StrategyCore::new(config.base.clone()),
             config,
@@ -142,7 +176,7 @@ impl SpotMarketMaker {
             halted: false,
             bid_orders: vec![None; levels],
             ask_orders: vec![None; levels],
-            depth: DepthMotion::new(levels),
+            depth,
         }
     }
 
@@ -182,6 +216,12 @@ impl SpotMarketMaker {
         if self.halted {
             return Ok(());
         }
+        let reference = self
+            .config
+            .reference_price
+            .as_ref()
+            .and_then(ReferencePrice::get);
+        let mid = reference.or(mid);
         if let Some(mid) = mid {
             self.last_mid = Some(mid);
         }
@@ -280,22 +320,27 @@ impl SpotMarketMaker {
                     order.is_closed(),
                     order.is_pending_update() || order.is_pending_cancel(),
                     order.venue_order_id().is_none(),
+                    order.price().map(|price| price.as_decimal()),
+                    order.quantity().as_decimal(),
                 )
             })
         };
-        match state {
-            None | Some((true, _, _)) => {
+        let cached = match state {
+            None | Some((true, _, _, _, _)) => {
                 self.set_active(side, level, None);
                 return self.submit_level(side, level, target, instrument);
             }
-            Some((_, true, _)) | Some((_, _, true)) => return Ok(()),
-            Some((false, false, false)) => {}
-        }
+            Some((_, true, _, _, _)) | Some((_, _, true, _, _)) => return Ok(()),
+            Some((false, false, false, price, quantity)) => (price, quantity),
+        };
 
         match target {
             Some(target) => {
                 let (price, quantity) = self.normalize(side, target, instrument)?;
-                if price != current.price || quantity != current.quantity {
+                // Compare against the authoritative cached order, not local
+                // bookkeeping: a rejected amend leaves the venue size/price
+                // unchanged and must be retried with fresh values.
+                if cached.0 != Some(price.as_decimal()) || cached.1 != quantity.as_decimal() {
                     self.modify_order(
                         current.client_order_id,
                         Some(quantity),
@@ -304,15 +349,6 @@ impl SpotMarketMaker {
                         None,
                         None,
                     )?;
-                    self.set_active(
-                        side,
-                        level,
-                        Some(ActiveOrder {
-                            client_order_id: current.client_order_id,
-                            price,
-                            quantity,
-                        }),
-                    );
                 }
             }
             None => {
@@ -354,15 +390,7 @@ impl SpotMarketMaker {
         );
         let client_order_id = order.client_order_id();
         self.submit_order(order, None, None, None)?;
-        self.set_active(
-            side,
-            level,
-            Some(ActiveOrder {
-                client_order_id,
-                price,
-                quantity,
-            }),
-        );
+        self.set_active(side, level, Some(ActiveOrder { client_order_id }));
         Ok(())
     }
 
@@ -466,7 +494,7 @@ impl DataActor for SpotMarketMaker {
         self.halted = false;
         self.bid_orders.fill(None);
         self.ask_orders.fill(None);
-        self.depth = DepthMotion::new(self.levels());
+        self.depth = DepthMotion::new(self.levels(), self.config.depth_size_jitter);
         Ok(())
     }
 
@@ -489,20 +517,31 @@ mod tests {
 
     #[test]
     fn depth_scales_stay_within_jitter_bounds() {
-        let mut motion = DepthMotion::new(4);
-        motion.regenerate(4, dec!(0.15));
-        for scale in motion.scales.bids.iter().chain(motion.scales.asks.iter()) {
-            assert!(*scale >= dec!(0.85), "scale {scale} below bound");
-            assert!(*scale <= dec!(1.15), "scale {scale} above bound");
+        let mut motion = DepthMotion::new(4, dec!(0.15));
+        for _ in 0..200 {
+            motion.regenerate(4, dec!(0.15));
+            for scale in motion
+                .scales
+                .bids
+                .iter()
+                .chain(motion.scales.asks.iter())
+                .chain(motion.scales.bid_gaps.iter())
+                .chain(motion.scales.ask_gaps.iter())
+            {
+                assert!(*scale >= dec!(0.85), "scale {scale} below bound");
+                assert!(*scale <= dec!(1.15), "scale {scale} above bound");
+            }
         }
     }
 
     #[test]
-    fn depth_scales_change_between_refreshes() {
-        let mut motion = DepthMotion::new(4);
-        motion.regenerate(4, dec!(0.15));
+    fn depth_scales_drift_smoothly_between_refreshes() {
+        let mut motion = DepthMotion::new(4, dec!(0.15));
         let first = motion.scales.clone();
         motion.regenerate(4, dec!(0.15));
         assert_ne!(first, motion.scales);
+        for (before, after) in first.bids.iter().zip(motion.scales.bids.iter()) {
+            assert!((*after - *before).abs() <= dec!(0.03));
+        }
     }
 }

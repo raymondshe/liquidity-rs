@@ -1,30 +1,68 @@
 # liquidity-rs
 
-Rust-native liquidity provider for the local `matchengine-raft` exchange, built on **NautilusTrader 0.69.0**. The first implementation targets the OrbStack **GBP/USD spot** market. Perpetuals, options, and external hedging are later stages.
+Rust-native liquidity provider for the local `matchengine-raft` exchange. It runs three market-making products:
+
+- **GBP/USD spot** — NautilusTrader 0.69.0 `LiveNode`
+- **BTC/USDT perpetual** — NautilusTrader 0.69.0 `LiveNode`, mark-price driven
+- **QQQ options** — standalone Tokio engine over the native options API
+
+The spot and perpetual bots use a custom out-of-tree Nautilus data/execution adapter. The options engine is separate because the options ledger exposes its own chain, mark and order APIs.
+
+## Components
+
+| Binary | Product | Execution |
+|---|---|---|
+| `liquidity-rs` | GBP/USD spot | Nautilus adapter, ledger intent polling, event feed |
+| `liquidity-rs` | BTC/USDT perpetual | Nautilus adapter, mark-price reference, margin account |
+| `options_mm` | QQQ options | Native `/options/v1` chain and order APIs |
+
+All three can run at the same time; they use separate logs and processes.
 
 ## Current scope
 
 - Custom out-of-tree Nautilus data and execution factories; no Python or PyO3.
-- Instrument bootstrap from `/demo/api/state` and ledger-backed account balances.
-- Reconnecting Binance-style `/md/ws` market data with depth-sequence validation, quote ticks, and trade ticks.
-- One post-only bid and ask per side with inventory skew, balance/position caps, and empty-book fallback to the last trade.
-- Multi-level depth ladder (5 levels per side by default), with geometric price spacing, size growth with depth, and periodic size variation so the book keeps changing.
+- Instrument bootstrap: spot/perpetual from `/demo/api/state`; options discover contracts through `/eapi/v1/exchangeInfo` and `/options/v1/chain`.
+- Spot builds a `CurrencyPair`, perpetual builds a `CryptoPerpetual`; options are discovered per contract.
+- Spot/perpetual reconnecting Binance-style `/md/ws` market data with depth-sequence validation, quote ticks, trade ticks, and the perpetual `@markPrice@1s` stream.
+- Perpetual fair value follows the venue mark (15-second staleness bound); both sides are margined from quote collateral, so asks do not require base inventory.
+- Spot and perpetual multi-level post-only ladder (5 levels per side by default), with size growth, uneven level spacing, and a bounded random walk over sizes and gaps.
+- Options engine discovers every QQQ contract for the configured expiries, quotes one post-only bid/ask per trading contract while the global stress-margin/premium budget allows, and prioritises near-the-money strikes.
 - Amend-in-place requoting, cancel-on-stop, and no automatic inventory flattening.
 - Durable intent polling with `submit=done`, plus event-driven accepted/amended/canceled/filled handling with event-ID deduplication.
-- Single-order `OrderStatusReport` queries from open-order state; bulk order/fill reconciliation remains unimplemented.
-- `MM_TRADING_ENABLED=false` by default, so the first run only logs quote decisions.
+- Startup sweeps cancel stale orders for the configured target; a recurring orphan sweep removes untracked venue orders after transport outages.
+- Options crossing protection: live-book BBO buffer plus cancel/replace on `amend_would_cross`.
+- Options chains can be promoted from `Listed` to `Trading` through the options ledger admin; the engine polls status every second.
+- `MM_TRADING_ENABLED` / `OPTIONS_TRADING_ENABLED` default to `false`, so a first run only logs quote decisions.
 
 ## Prerequisites
 
 - Rust **1.100.0**; Nautilus crates are pinned to **0.69.0**. Do not mix Nautilus versions.
-- The local terminal at <http://127.0.0.1:8080/?view=spot>.
+- The local terminal:
+  - spot: <http://127.0.0.1:8080/?view=spot>
+  - perpetual: <http://127.0.0.1:8080/?view=perp>
+  - options: <http://127.0.0.1:8080/?view=options&underlying=QQQ>
 - Local trading user **1**. The demo accepts dummy credentials; no secret is required or stored.
 
-The provided host toolchain is available at:
+The host toolchain is available at:
 
 ```shell
 export PATH="$HOME/.rustup/toolchains/1.100.0-aarch64-apple-darwin/bin:$PATH"
 ```
+
+The terminal/BFF on `127.0.0.1:8080` is a Kubernetes port-forward in the OrbStack `match-quickstart` namespace:
+
+```shell
+kubectl -n match-quickstart port-forward svc/quick-terminal 8080:80
+```
+
+If `kubectl` is not on `PATH`, use the OrbStack binary:
+
+```shell
+/Applications/OrbStack.app/Contents/MacOS/xbin/kubectl \
+  -n match-quickstart port-forward svc/quick-terminal 8080:80
+```
+
+Keep the forward supervised (restart on exit); all three market makers depend on it.
 
 ## Verify
 
@@ -34,30 +72,105 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-## Run with order submission disabled
+## Spot market maker
+
+Observe only:
 
 ```shell
-MM_TRADING_ENABLED=false LIQUIDITY_LOG_LEVEL=info cargo run
+MM_TRADING_ENABLED=false \
+LIQUIDITY_LOG_LEVEL=info \
+cargo run --bin liquidity-rs
 ```
 
-Expected initial quote around the lab's `1.3` last trade:
-
-```text
-bid = 1.29900
-ask = 1.30100
-```
-
-Stop with `Ctrl-C`; the node cancels strategy orders but does not close the position.
-
-## Enable local order submission
-
-**Only do this against the local dummy account.**
+Submit orders on the local dummy account:
 
 ```shell
-MM_TRADING_ENABLED=true LIQUIDITY_LOG_LEVEL=info cargo run
+MM_TRADING_ENABLED=true \
+LIQUIDITY_LOG_LEVEL=info \
+cargo run --bin liquidity-rs
 ```
 
-Defaults are deliberately small: `1 GBP` per order and `100 GBP` maximum net position. Tune through environment variables, not source edits.
+Defaults are deliberately small: `1 GBP` per order and `100 GBP` maximum net position. The bot quotes a multi-level post-only ladder around the last trade or the current book mid.
+
+Stop with `Ctrl-C`; the node cancels strategy orders but does not flatten inventory.
+
+## BTC/USDT perpetual
+
+The venue target is `btcusdt-perp` (tick `0.01`, lot `0.0001`, ±500 bps price band around the mark).
+
+```shell
+DEMO_TARGET=btcusdt-perp \
+MM_TRADING_ENABLED=true \
+MM_ORDER_SIZE=0.001 \
+MM_MAX_POSITION=0.05 \
+MM_HALF_SPREAD=10 \
+MM_INVENTORY_SKEW=200 \
+MM_DEPTH_LEVELS=5 \
+MM_DEPTH_STEP_BPS=2 \
+LIQUIDITY_LOG_LEVEL=info \
+cargo run --bin liquidity-rs
+```
+
+- Fair value comes from `btcusdt-perp@markPrice@1s`; the local book is not used as the perpetual reference.
+- Both sides are sized from USDT buying power at a local 10x margin assumption; the venue enforces its own leverage and price band.
+- Keep `MM_ORDER_SIZE` and `MM_MAX_POSITION` in BTC. The example ladder totals roughly `0.005 BTC` per side.
+- The venue's `perp-sim.py` demo also manages user 1; stop it before running this bot, or the two will cancel and duplicate each other's orders.
+- Funding is charged by the venue but is not modelled in local PnL.
+
+## QQQ options market maker
+
+The options engine discovers every QQQ contract for the configured expiries, uses the venue chain marks as fair value, and quotes one post-only bid and ask per trading contract. The current lab has **146 contracts** across four expiries: 12-14, 12-15, 12-16 and 12-25 2026 (42 + 42 + 42 + 20).
+
+```shell
+OPTIONS_TRADING_ENABLED=true \
+OPTIONS_EXPIRIES=1797282000000,1797368400000,1797454800000,1798156800000 \
+OPTIONS_ORDER_SIZE=1 \
+OPTIONS_MAX_POSITION=2 \
+OPTIONS_EDGE_BPS=30 \
+OPTIONS_LEVERAGE=5 \
+RUST_LOG=info \
+cargo run --bin options_mm
+```
+
+Observe only with `OPTIONS_TRADING_ENABLED=false`. The engine uses `RUST_LOG`, not `LIQUIDITY_LOG_LEVEL`.
+
+### Chain status and activation
+
+The options engine quotes only contracts whose venue status is `TRADING`. It polls `/eapi/v1/exchangeInfo` every second, so a chain promoted by the venue is picked up without a restart. `Listed`/`PENDING` contracts are skipped.
+
+In the current lab all 146 contracts were promoted to `TRADING` through the options ledger admin. The admin subcommand is a local addition to the `matchengine-raft` repo:
+
+```shell
+# in matchengine-raft
+kubectl -n match-quickstart port-forward svc/quick-options-ledger 7400:7400
+./options_ledger/target/debug/options-cli \
+  --options-addr 127.0.0.1:7400 \
+  set-status --contracts <comma-separated-contract-ids> --status trading
+```
+
+### Collateral and coverage
+
+Options collateral is USD and lives in the options margin account. Deposit from spot with:
+
+```shell
+curl -sS -X POST http://127.0.0.1:8080/demo/api/wallet/transfer \
+  -H 'Content-Type: application/json' \
+  -H 'X-Demo-Action: submit' \
+  -d '{"user_id":1,"target":"QQQ-261225-640-C","from":"spot","to":"options","amount":"900000","client_transfer_id":"options-fund-1"}'
+```
+
+Short options use stress initial margin, roughly `$7k–$13k` per contract depending on strike/expiry. Two-sided one-contract coverage of all 146 contracts needs roughly `$1.8–$1.9M`; the engine quotes as many contracts as the budget allows, prioritising near-the-money strikes, and expands automatically when more collateral is deposited. It never exceeds the configured buffer.
+
+At the time of writing the options account is ~`$1.09M` with ~`$1.07M` held, which covers the 12-25 chain fully and a broad ATM-weighted subset of the other chains.
+
+### Quoting and recovery
+
+- Fair value is the chain mark, refreshed every second; the underlying price comes from `/options/v1/mark`.
+- A configurable **crossing buffer** (3 ticks by default) keeps a bid below the live best ask and an ask above the live best bid. It reads the contract's live book immediately before each place/amend; the chain `bid`/`ask` are theoretical, not the matching-engine book.
+- If an amend still returns `amend_would_cross`, the engine cancels the old order and re-places at the buffered price on the next cycle instead of retrying the same crossing amend.
+- Rejected orders already in the ledger are immutable history. The buffer stops new `amend_would_cross` rows; it cannot delete old ones.
+- Open orders are reconciled from the global options order feed every five cycles. Startup cancels all user options orders for a clean book.
+- Delta hedging, portfolio/SPAN margin, and funding/PnL attribution are not implemented; the venue handles premium, settlement and margin.
 
 ## Configuration
 
@@ -71,39 +184,159 @@ set +a
 
 `.env.example` lists all settings.
 
+### Common
+
 | Variable | Default | Purpose |
 |---|---|---|
 | `DEMO_REST_URL` | `http://127.0.0.1:8080` | Demo REST root |
 | `DEMO_WS_URL` | `ws://127.0.0.1:8080/md/ws` | Binance-style market-data WebSocket |
-| `DEMO_TARGET` | `gbpusd` | Venue target/instrument |
+| `DEMO_TARGET` | `gbpusd` | Spot/perp venue target |
 | `DEMO_USER_ID` | `1` | Local ledger user |
-| `MM_TRADING_ENABLED` | `false` | Submit orders only when `true` |
-| `MM_ORDER_SIZE` | `1` | Base quantity per side |
+| `MM_TRADING_ENABLED` | `false` | Spot/perp order submission |
+| `LIQUIDITY_LOG_LEVEL` | `info` | Nautilus logger level |
+
+### Spot and perpetual
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MM_ORDER_SIZE` | `1` | Base quantity per level |
 | `MM_MAX_POSITION` | `100` | Maximum net base position |
-| `MM_HALF_SPREAD` | `0.001` | Distance from reservation price to each side |
+| `MM_HALF_SPREAD` | `0.001` | Best-quote distance from reservation price |
 | `MM_INVENTORY_SKEW` | `0.00001` | Reservation-price adjustment per base unit held |
-| `MM_DEPTH_LEVELS` | `5` | Price levels per side, including the best quote |
-| `MM_DEPTH_STEP_BPS` | `4` | Extra spacing between depth levels, in basis points |
-| `MM_DEPTH_SIZE_GROWTH` | `1.35` | Size multiplier for each deeper level |
-| `MM_DEPTH_SIZE_JITTER` | `0.15` | Fractional size variation per depth refresh |
-| `MM_DEPTH_REFRESH_MS` | `4000` | How often depth sizes are regenerated |
+| `MM_DEPTH_LEVELS` | `5` | Price levels per side |
+| `MM_DEPTH_STEP_BPS` | `4` | Base spacing between levels |
+| `MM_DEPTH_SIZE_GROWTH` | `1.35` | Size multiplier per deeper level |
+| `MM_DEPTH_SIZE_JITTER` | `0.15` | Band for size/gap random walk |
+| `MM_DEPTH_REFRESH_MS` | `4000` | Size/gap refresh cadence |
 | `MM_FALLBACK_FAIR_PRICE` | last trade | Empty-book fair value override |
-| `MM_REQUOTE_INTERVAL_MS` | `500` | Periodic order review cadence |
-| `LIQUIDITY_LOG_LEVEL` | `info` | Nautilus logger level (`debug` for adapter diagnostics) |
+| `MM_REQUOTE_INTERVAL_MS` | `500` | Periodic review cadence |
+| `MM_CANCEL_STALE_ON_START` | `true` | Cancel the target's stale orders before quoting |
+
+### Options
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPTIONS_REST_URL` | `http://127.0.0.1:8080` | Options/BFF REST root |
+| `OPTIONS_UNDERLYING` | `QQQ` | Option underlying |
+| `OPTIONS_EXPIRIES` | four 2026 timestamps | Comma-separated expiry timestamps |
+| `OPTIONS_USER_ID` | `1` | Options ledger user |
+| `OPTIONS_TRADING_ENABLED` | `false` | Submit options orders |
+| `OPTIONS_ORDER_SIZE` | `1` | Contracts per side |
+| `OPTIONS_MAX_POSITION` | `2` | Max signed contracts per contract |
+| `OPTIONS_EDGE_BPS` | `30` | Half-spread from mark, in bps |
+| `OPTIONS_INVENTORY_SKEW_BPS` | `20` | Reservation shift per held contract |
+| `OPTIONS_TICK` | `0.01` | Price tick |
+| `OPTIONS_CROSS_BUFFER_TICKS` | `3` | Ticks kept away from the live opposite best quote |
+| `OPTIONS_MULTIPLIER` | `100` | Contract multiplier for premium checks |
+| `OPTIONS_REFRESH_MS` | `1000` | Chain/quote cycle |
+| `OPTIONS_LEVERAGE` | `5` | Requested leverage for short options |
+| `OPTIONS_MARGIN_BUFFER_BPS` | `500` | Fraction of free collateral reserved |
+| `OPTIONS_MIN_BUFFER` | `5000` | Absolute free-collateral reserve |
+| `OPTIONS_MAX_ACTIONS_PER_CYCLE` | `60` | Place/amend/cancel cap per cycle |
+| `OPTIONS_MAX_OPEN_ORDERS` | `400` | Local open-order cap |
+| `OPTIONS_RECONCILE_EVERY` | `5` | Cycles between open-order reconciliations |
+| `OPTIONS_DEPOSIT_USD` | unset | Optional spot→options deposit at startup |
+| `RUST_LOG` | `info` | Options engine log level |
+
+## Order lifecycle and recovery
+
+- **Startup sweep** — with trading enabled, the bot cancels all user orders on its target/account before quoting. This prevents ladders from stacking after a restart.
+- **Perpetual orphan sweep** — every 30 seconds the Nautilus execution adapter cancels venue orders older than 10 seconds that are not in its current sequence map. This cleans up after BFF port-forward outages or interrupted amends.
+- **Perpetual amend sequences** — the venue reports an intermediate ledger sequence before the engine binds the replacement. The adapter waits for the `amended` event (or resolves the live sequence from venue state) before the next amend.
+- **Options reconciliation** — open orders are read from the global options order feed every five cycles; quotes missing from the feed are dropped.
+- **Options crossing protection** — live-book crossing buffer (3 ticks default) plus cancel/replace on `amend_would_cross`; place prices are clamped with the same live book.
+- **Venue ledger resets** — `no ledger intent for engine sequence …` and `no perp order for sequence …` mean the venue forgot the order. The adapter closes it locally and the strategy re-submits; a stale venue order is cleaned by the orphan sweep.
+
+## Operations
+
+Logs:
+
+| Process | Log |
+|---|---|
+| Spot | `liquidity-rs.log` |
+| Perpetual | `liquidity-rs-perp.log` |
+| Options | `options-mm.log` |
+
+Check running processes:
+
+```shell
+pgrep -fl 'target/debug/liquidity-rs|target/debug/options_mm'
+```
+
+Stop a bot:
+
+```shell
+kill -INT <pid>
+```
+
+Restart examples:
+
+```shell
+# spot
+nohup env MM_TRADING_ENABLED=true LIQUIDITY_LOG_LEVEL=info \
+  ./target/debug/liquidity-rs > liquidity-rs.log 2>&1 &
+
+# perpetual
+nohup env DEMO_TARGET=btcusdt-perp MM_TRADING_ENABLED=true \
+  MM_ORDER_SIZE=0.001 MM_MAX_POSITION=0.05 \
+  MM_HALF_SPREAD=10 MM_INVENTORY_SKEW=200 \
+  MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=2 \
+  LIQUIDITY_LOG_LEVEL=info \
+  ./target/debug/liquidity-rs > liquidity-rs-perp.log 2>&1 &
+
+# options
+nohup env OPTIONS_TRADING_ENABLED=true OPTIONS_EDGE_BPS=30 \
+  OPTIONS_LEVERAGE=5 RUST_LOG=info \
+  ./target/debug/options_mm > options-mm.log 2>&1 &
+```
+
+Keep the terminal port-forward alive with a restart loop:
+
+```shell
+while true; do
+  kubectl -n match-quickstart port-forward svc/quick-terminal 8080:80
+  sleep 2
+done
+```
+
+If the forward drops, venue requests fail, the spot/perp bots log transport errors, and their orphan sweep cleans any resulting duplicates after recovery.
 
 ## Layout
 
-- `src/adapter/` — Nautilus factories, instrument mapping, and live data/execution clients.
-- `src/venue/` — exact-decimal demo DTOs, REST client, WebSocket client, and local book synchronization.
-- `src/quoting.rs` — deterministic, unit-tested quote and size calculation.
-- `src/strategy.rs` — Nautilus strategy and order-lifecycle handling.
-- `src/main.rs` — environment bootstrap and `LiveNode` assembly.
+- `src/adapter/` — Nautilus factories, instrument mapping, live data/execution clients, startup/orphan sweeps.
+- `src/venue/` — exact-decimal demo DTOs, REST client, WebSocket client, local book synchronization.
+- `src/quoting.rs` — deterministic spot/perp ladder construction, caps, and unit tests.
+- `src/reference.rs` — shared mark price for perpetual fair value, with a 15s staleness bound.
+- `src/strategy.rs` — Nautilus spot/perp strategy and order-lifecycle handling.
+- `src/options/` — QQQ options chain discovery, mark-driven quoting, margin budget, native options order API.
+- `src/bin/options_mm.rs` — options engine entry point.
+- `src/main.rs` — spot/perp environment bootstrap and `LiveNode` assembly.
 
 ## Current safety limits
 
-- Startup reconciliation is **disabled**. Single-order queries are implemented, but bulk open-order/fill reports are not; do not enable `.with_reconciliation(true)` until those are implemented.
-- Public Nautilus order-book delta/depth subscriptions are not implemented yet. The strategy consumes quote ticks derived from validated depth and `bookTicker` updates.
-- Only limit orders with GTC, IOC, or FOK are accepted by the execution adapter. The strategy uses GTC post-only orders.
-- Venue order history does not include the original client order ID. The adapter maintains a client-order/intent/engine-sequence map only for orders submitted in the current process.
-- HTTP 4xx responses are explicit rejections. Timeouts and 5xx responses remain unresolved for recovery instead of being reported as rejected.
+- Nautilus startup reconciliation is **disabled**. Single-order queries are implemented, but bulk open-order/fill reports are not; do not enable `.with_reconciliation(true)` until those are implemented.
+- Public Nautilus order-book delta/depth subscriptions are not implemented. Spot/perp consume quote ticks derived from validated depth and `bookTicker`; options use the chain mark REST feed.
+- Only limit orders with GTC, IOC, or FOK are accepted by the Nautilus adapter. Spot/perp use GTC post-only; options use GTC post-only through the native API.
+- Venue order history does not include the original client order ID. The Nautilus adapter keeps a client-order/intent/engine-sequence map only for orders submitted in the current process.
+- `symbol.locked` in the demo state is not an order gate: the venue still accepts and rests orders while it reports `true`.
+- The perpetual ledger rejects prices outside ±500 bps of the mark (`perp_price_band`).
+- Options `Listed`/`PENDING` contracts cannot be quoted until the venue status is `TRADING`.
+- Options stress margin is conservative and does not net positions; full two-sided coverage of all 146 contracts needs ~`$1.8–1.9M`.
+- Rejected options orders are immutable ledger history. The live-book crossing buffer prevents new `amend_would_cross`/`post_only_would_cross` rows but cannot delete old ones.
+- Options delta hedging, portfolio/SPAN margin and funding/PnL attribution are not implemented.
+- HTTP 4xx responses are explicit rejections. Timeouts and 5xx remain unresolved for recovery instead of being reported as rejected.
 - This is an initial local integration, not a production-certified low-latency deployment. Measure wire-to-quote and fill-to-hedge latency before making performance claims.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Terminal shows no orders | `pgrep` bots; curl `http://127.0.0.1:8080/demo/api/state`; check the 8080 port-forward |
+| Perp book has stale bids/no asks | Restart the perp bot; startup sweep clears the target, orphan sweep cleans runtime leftovers |
+| Spot/perp duplicate orders after an outage | Restart the bot; `MM_CANCEL_STALE_ON_START=true` cancels the stale ladder |
+| Options order shows `Rejected` | Inspect `/demo/api/events?target=<symbol>`; `amend_would_cross`/`post_only_would_cross` rows are historical, new ones are clamped to the live book |
+| Options place fails `insufficient_collateral` | The margin budget is exhausted; deposit more USD or reduce open orders |
+| Options chain missing | Check the expiry timestamp and venue contract status; promote via `options-cli set-status` |
+| `no ledger intent` / `no perp order` | Venue ledger reset/sequence drift; the adapter self-heals, verify the orphan sweep log |
+| `perp_price_band` rejection | Quote is outside ±500 bps of mark; widen/adjust `MM_HALF_SPREAD`/depth |
+| Port-forward keeps dropping | Run the restart loop above; all bots recover automatically |
