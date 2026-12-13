@@ -246,6 +246,7 @@ set +a
 - **Options reconciliation** — open orders are read from the global options order feed every five cycles; quotes missing from the feed are dropped.
 - **Options crossing protection** — live-book crossing buffer (3 ticks default) plus cancel/replace on `amend_would_cross`; place prices are clamped with the same live book.
 - **Venue ledger resets** — `no ledger intent for engine sequence …` and `no perp order for sequence …` mean the venue forgot the order. The adapter closes it locally and the strategy re-submits; a stale venue order is cleaned by the orphan sweep.
+- **Mark-risk halts** — a 503 such as `perp mark is older than 5000 ms` or `no fresh index sources` means the venue did not create the order. The adapter treats it as a retryable rejection, clears the slot, and re-submits when the mark is healthy instead of leaving the strategy stuck.
 
 ## Operations
 
@@ -333,6 +334,7 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 |---|---|
 | Terminal shows no orders | `pgrep` bots; curl `http://127.0.0.1:8080/demo/api/state`; check the 8080 port-forward |
 | Perp book has stale bids/no asks | Restart the perp bot; startup sweep clears the target, orphan sweep cleans runtime leftovers |
+| Perp book empty / not quoting | Check `perp.mark.timestamp_ms` age and `/md/ready`; mark-risk 503s are retried, restore the mark source if stale |
 | Spot/perp duplicate orders after an outage | Restart the bot; `MM_CANCEL_STALE_ON_START=true` cancels the stale ladder |
 | Options order shows `Rejected` | Inspect `/demo/api/events?target=<symbol>`; `amend_would_cross`/`post_only_would_cross` rows are historical, new ones are clamped to the live book |
 | Options place fails `insufficient_collateral` | The margin budget is exhausted; deposit more USD or reduce open orders |

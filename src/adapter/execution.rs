@@ -238,7 +238,7 @@ impl DemoExecutionClient {
             Ok(response) => response,
             Err(VenueError::Api {
                 status, message, ..
-            }) if status.is_client_error() => {
+            }) if status.is_client_error() || is_risk_halt(&message) => {
                 Self::reject_submit(&state, &emitter, client_order_id, &message);
                 return Ok(());
             }
@@ -1255,6 +1255,17 @@ fn missing_ledger_intent(reason: &str) -> bool {
         || reason.contains("no options order")
 }
 
+/// A deterministic venue-side risk halt means the submit did not create an
+/// order. Treat it as a rejection so the strategy can retry instead of
+/// leaving the slot stuck in an ambiguous pending submit.
+fn is_risk_halt(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("new risk is halted")
+        || message.contains("mark is older than")
+        || message.contains("mark is unhealthy")
+        || message.contains("no fresh index sources")
+}
+
 /// Best-effort cleanup for a side/price level where the venue forgot an
 /// order: if the replacement has not landed yet, a leftover order may still
 /// rest there under a sequence we no longer track. Only untracked sequences
@@ -1989,6 +2000,17 @@ mod tests {
     fn missing_ledger_intent_covers_perp_orders() {
         assert!(missing_ledger_intent("no perp order for sequence 200"));
         assert!(missing_ledger_intent("no spot order for sequence 7"));
+    }
+
+    #[test]
+    fn risk_halt_messages_are_retryable_rejections() {
+        assert!(is_risk_halt(
+            "perp mark is older than 5000 ms, new risk is halted"
+        ));
+        assert!(is_risk_halt(
+            "perp mark is unhealthy, new risk is halted: no fresh index sources"
+        ));
+        assert!(!is_risk_halt("insufficient balance"));
     }
 
     #[test]
