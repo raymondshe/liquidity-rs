@@ -134,6 +134,8 @@ cargo run --bin options_mm
 
 Observe only with `OPTIONS_TRADING_ENABLED=false`. The engine uses `RUST_LOG`, not `LIQUIDITY_LOG_LEVEL`.
 
+To stop market making on one chain, remove its timestamp from `OPTIONS_EXPIRIES` and restart. The startup sweep cancels every open options order for the user regardless of expiry, so the omitted chain stops quoting and goes flat (for example, dropping `1798156800000` disables the 12-25 chain).
+
 ### Chain status and activation
 
 The options engine quotes only contracts whose venue status is `TRADING`. It polls `/eapi/v1/exchangeInfo` every second, so a chain promoted by the venue is picked up without a restart. `Listed`/`PENDING` contracts are skipped.
