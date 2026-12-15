@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -32,10 +33,17 @@ use rust_decimal::Decimal;
 use tokio::{sync::watch, task::JoinHandle};
 
 use super::{MATCHENGINE_VENUE, config::DemoClientConfig};
-use crate::venue::{
-    http::{DemoHttpClient, VenueError},
-    model::{AssetsResponse, DeskOrder, EventId, MatchEvent, NewLimitOrder, OrderIntentResponse},
+use crate::{
+    venue::{
+        http::{DemoHttpClient, VenueError},
+        model::{
+            AssetsResponse, DeskOrder, EventId, MatchEvent, NewLimitOrder, OrderIntentResponse,
+        },
+    },
+    venue_write_lock::{VenueWriteLock, default_venue_lock_path},
 };
+
+const VENUE_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 
 type SharedState = Arc<Mutex<ExecutionState>>;
 
@@ -84,6 +92,7 @@ pub struct DemoExecutionClient {
     http: DemoHttpClient,
     emitter: ExecutionEventEmitter,
     state: SharedState,
+    write_lock: Option<PathBuf>,
     shutdown: Option<watch::Sender<bool>>,
     poll_task: Option<JoinHandle<()>>,
 }
@@ -115,15 +124,28 @@ impl DemoExecutionClient {
             account_type,
             None,
         );
+        let write_lock = config
+            .perpetual
+            .then(|| default_venue_lock_path(&config.venue.target));
         Ok(Self {
             core,
             config,
             http,
             emitter,
             state: Arc::new(Mutex::new(ExecutionState::default())),
+            write_lock,
             shutdown: None,
             poll_task: None,
         })
+    }
+
+    async fn acquire_write_lock(path: &Option<PathBuf>) -> Result<Option<VenueWriteLock>> {
+        match path {
+            Some(path) => Ok(Some(
+                VenueWriteLock::acquire(path, VENUE_WRITE_LOCK_TIMEOUT).await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     pub fn set_event_sender(&mut self, sender: impl Into<EventSender<ExecutionEvent>>) {
@@ -233,8 +255,21 @@ impl DemoExecutionClient {
         emitter: ExecutionEventEmitter,
         state: SharedState,
         context: OrderContext,
+        write_lock: Option<PathBuf>,
     ) -> Result<()> {
         let client_order_id = context.client_order_id;
+        let _lock = match Self::acquire_write_lock(&write_lock).await {
+            Ok(lock) => lock,
+            Err(error) => {
+                Self::reject_submit(
+                    &state,
+                    &emitter,
+                    client_order_id,
+                    &format!("venue write lock unavailable: {error}"),
+                );
+                return Ok(());
+            }
+        };
         let request = NewLimitOrder {
             side: order_side_name(context.order.order_side())?.to_string(),
             price: context.current_price.to_string(),
@@ -326,8 +361,22 @@ impl DemoExecutionClient {
         order: OrderAny,
         venue_order_id: VenueOrderId,
         causation_id: UUID4,
+        write_lock: Option<PathBuf>,
     ) -> Result<()> {
         let client_order_id = order.client_order_id();
+        let _lock = match Self::acquire_write_lock(&write_lock).await {
+            Ok(lock) => lock,
+            Err(error) => {
+                emitter.emit_order_cancel_rejected(
+                    &order,
+                    Some(venue_order_id),
+                    &format!("venue write lock unavailable: {error}"),
+                    get_atomic_clock_realtime().get_time_ns(),
+                    Some(causation_id),
+                );
+                return Ok(());
+            }
+        };
         let (pending_amend, amend_intent_id, current_sequence) = {
             let state = state.lock().expect("execution state poisoned");
             let context = state.orders.get(&client_order_id);
@@ -625,6 +674,7 @@ impl ExecutionClient for DemoExecutionClient {
             .orders
             .insert(cmd.client_order_id, context.clone());
         self.emitter.emit_order_submitted(&order);
+        let write_lock = self.write_lock.clone();
         self.spawn_task(
             "submit_order",
             Self::submit_order_task(
@@ -632,6 +682,7 @@ impl ExecutionClient for DemoExecutionClient {
                 self.emitter.clone(),
                 Arc::clone(&self.state),
                 context,
+                write_lock,
             ),
         );
         Ok(())
@@ -648,6 +699,7 @@ impl ExecutionClient for DemoExecutionClient {
             );
             return Ok(());
         };
+        let write_lock = self.write_lock.clone();
         self.spawn_task(
             "cancel_order",
             Self::cancel_order_task(
@@ -657,6 +709,7 @@ impl ExecutionClient for DemoExecutionClient {
                 order,
                 venue_order_id,
                 cmd.command_id,
+                write_lock,
             ),
         );
         Ok(())
@@ -679,8 +732,16 @@ impl ExecutionClient for DemoExecutionClient {
         let http = self.http.clone();
         let emitter = self.emitter.clone();
         let state = Arc::clone(&self.state);
+        let write_lock = self.write_lock.clone();
         self.spawn_task("cancel_all_orders", async move {
             for context in orders {
+                let _lock = match DemoExecutionClient::acquire_write_lock(&write_lock).await {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        log::warn!("cancel-all venue write lock unavailable: {error}");
+                        continue;
+                    }
+                };
                 let venue_order_id = match context.venue_order_id {
                     Some(venue_order_id) => venue_order_id,
                     None => {
@@ -837,7 +898,22 @@ impl ExecutionClient for DemoExecutionClient {
         let http = self.http.clone();
         let emitter = self.emitter.clone();
         let state = Arc::clone(&self.state);
+        let write_lock = self.write_lock.clone();
         self.spawn_task("modify_order", async move {
+            let _lock = match DemoExecutionClient::acquire_write_lock(&write_lock).await {
+                Ok(lock) => lock,
+                Err(error) => {
+                    clear_pending_amend(&state, &cmd.client_order_id, token);
+                    emitter.emit_order_modify_rejected(
+                        &order,
+                        Some(latest_venue_order_id),
+                        &format!("venue write lock unavailable: {error}"),
+                        get_atomic_clock_realtime().get_time_ns(),
+                        Some(cmd.command_id),
+                    );
+                    return Ok(());
+                }
+            };
             let (current_price, current_total, filled_quantity) = {
                 let state = state.lock().expect("execution state poisoned");
                 let Some(context) = state.orders.get(&cmd.client_order_id) else {
@@ -1493,14 +1569,16 @@ async fn wait_for_intent(
     operation: IntentOperation,
     previous_sequence: Option<u64>,
 ) -> Result<OrderIntentResponse> {
-    for _ in 0..300 {
+    // Keep the venue-write lock holder bounded. A genuinely unresolved intent
+    // is retried by the strategy instead of monopolizing the perp venue.
+    for _ in 0..50 {
         let intent = http.order_intent(intent_id).await?;
         if intent_complete(&intent, operation, previous_sequence) {
             return Ok(intent);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    bail!("intent {intent_id} did not complete within 30 seconds")
+    bail!("intent {intent_id} did not complete within 5 seconds")
 }
 
 async fn wait_for_amend_event(state: &SharedState, sequence: u64, timeout: Duration) -> bool {

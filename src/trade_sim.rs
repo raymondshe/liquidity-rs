@@ -8,6 +8,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,6 +23,7 @@ use tokio::time::MissedTickBehavior;
 use crate::{
     options::model::ExchangeInfo,
     recovery::{RecoveryBackoff, RecoveryGate},
+    venue_write_lock::{VenueWriteLock, default_venue_lock_path},
 };
 
 const DEFAULT_ASSET_LIST: &str = "spot,perp,options";
@@ -1049,6 +1051,7 @@ struct Simulator {
     last_fund_check: Instant,
     recovery: HashMap<Asset, RecoveryBackoff>,
     last_order_sweep: Instant,
+    perp_write_lock: Option<PathBuf>,
     stats: Stats,
     cycle: u64,
 }
@@ -1061,6 +1064,9 @@ impl Simulator {
             .into_iter()
             .map(|asset| (asset, RecoveryBackoff::new(initial, max)))
             .collect();
+        let perp_write_lock = config
+            .has(Asset::Perp)
+            .then(|| default_venue_lock_path(&config.perp_target));
         Self {
             config,
             bff,
@@ -1073,6 +1079,7 @@ impl Simulator {
             last_fund_check: Instant::now(),
             recovery,
             last_order_sweep: Instant::now(),
+            perp_write_lock,
             stats: Stats::default(),
             cycle: 0,
         }
@@ -1602,6 +1609,18 @@ impl Simulator {
             }
             return;
         }
+        let _lock = match self.perp_write_lock.as_ref() {
+            Some(path) => match VenueWriteLock::acquire(path, Duration::from_secs(10)).await {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    self.asset_failure(Asset::Perp);
+                    self.stats.errors += 1;
+                    warn!("trade sim perp write lock unavailable: {error}");
+                    return;
+                }
+            },
+            None => None,
+        };
         let client_order_id = self.next_client_id("perp");
         let result = self
             .bff
