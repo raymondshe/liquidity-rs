@@ -1051,6 +1051,7 @@ struct Simulator {
     last_fund_check: Instant,
     recovery: HashMap<Asset, RecoveryBackoff>,
     last_order_sweep: Instant,
+    spot_write_lock: Option<PathBuf>,
     perp_write_lock: Option<PathBuf>,
     stats: Stats,
     cycle: u64,
@@ -1064,6 +1065,9 @@ impl Simulator {
             .into_iter()
             .map(|asset| (asset, RecoveryBackoff::new(initial, max)))
             .collect();
+        let spot_write_lock = config
+            .has(Asset::Spot)
+            .then(|| default_venue_lock_path(&config.spot_target));
         let perp_write_lock = config
             .has(Asset::Perp)
             .then(|| default_venue_lock_path(&config.perp_target));
@@ -1079,6 +1083,7 @@ impl Simulator {
             last_fund_check: Instant::now(),
             recovery,
             last_order_sweep: Instant::now(),
+            spot_write_lock,
             perp_write_lock,
             stats: Stats::default(),
             cycle: 0,
@@ -1414,6 +1419,18 @@ impl Simulator {
             self.spot_next = self.spot_next.opposite();
             return;
         }
+        let _lock = match self.spot_write_lock.as_ref() {
+            Some(path) => match VenueWriteLock::acquire(path, Duration::from_secs(10)).await {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    self.asset_failure(Asset::Spot);
+                    self.stats.errors += 1;
+                    warn!("trade sim spot write lock unavailable: {error}");
+                    return;
+                }
+            },
+            None => None,
+        };
         let maker_order_id = self.next_client_id("spot-maker");
         let maker = match self
             .bff

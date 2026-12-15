@@ -124,9 +124,7 @@ impl DemoExecutionClient {
             account_type,
             None,
         );
-        let write_lock = config
-            .perpetual
-            .then(|| default_venue_lock_path(&config.venue.target));
+        let write_lock = Some(default_venue_lock_path(&config.venue.target));
         Ok(Self {
             core,
             config,
