@@ -38,6 +38,7 @@ use crate::{
         http::{DemoHttpClient, VenueError},
         model::{
             AssetsResponse, DeskOrder, EventId, MatchEvent, NewLimitOrder, OrderIntentResponse,
+            StateResponse,
         },
     },
     venue_write_lock::{VenueWriteLock, default_venue_lock_path},
@@ -61,6 +62,7 @@ struct OrderContext {
     pending_amend: bool,
     amend_token: u64,
     last_event_id: Option<EventId>,
+    updated_at: Instant,
 }
 
 #[derive(Default)]
@@ -74,6 +76,9 @@ struct ExecutionState {
     last_account_json: Option<String>,
     base_currency: Option<Currency>,
     quote_currency: Option<Currency>,
+    state_cache: Option<(Instant, StateResponse)>,
+    query_order_failures: u32,
+    query_order_backoff_until: Option<Instant>,
 }
 
 fn clear_pending_amend(state: &SharedState, client_order_id: &ClientOrderId, token: u64) {
@@ -237,6 +242,7 @@ impl DemoExecutionClient {
             let venue_order_id = VenueOrderId::from(sequence.to_string());
             context.venue_order_id = Some(venue_order_id);
             context.accepted = true;
+            context.updated_at = Instant::now();
             let context = context.clone();
             state.sequences.insert(sequence, client_order_id);
             context
@@ -572,7 +578,11 @@ impl ExecutionClient for DemoExecutionClient {
 
     fn reset(&mut self) -> Result<()> {
         self.stop_tasks();
-        self.state.lock().expect("execution state poisoned").cursor = None;
+        let mut state = self.state.lock().expect("execution state poisoned");
+        state.cursor = None;
+        state.state_cache = None;
+        state.query_order_failures = 0;
+        state.query_order_backoff_until = None;
         Ok(())
     }
 
@@ -665,6 +675,7 @@ impl ExecutionClient for DemoExecutionClient {
             pending_amend: false,
             amend_token: 0,
             last_event_id: None,
+            updated_at: Instant::now(),
         };
         self.state
             .lock()
@@ -1112,6 +1123,7 @@ impl ExecutionClient for DemoExecutionClient {
                             context.venue_order_id = Some(new_venue_id);
                             context.pending_amend = false;
                             context.amend_intent_id = None;
+                            context.updated_at = Instant::now();
                         }
                         state
                             .sequences
@@ -1281,7 +1293,52 @@ async fn build_order_status_report(
     let Some(sequence) = sequence else {
         return Ok(None);
     };
-    let state_snapshot = http.state(200).await?;
+    let now = Instant::now();
+    let (cached, backoff_until) = {
+        let state = state.lock().expect("execution state poisoned");
+        (
+            state
+                .state_cache
+                .as_ref()
+                .filter(|(at, _)| now.duration_since(*at) < Duration::from_millis(500))
+                .map(|(_, snapshot)| snapshot.clone()),
+            state.query_order_backoff_until,
+        )
+    };
+    if cached.is_none() && backoff_until.is_some_and(|until| now < until) {
+        return Ok(None);
+    }
+    let state_snapshot = if let Some(snapshot) = cached {
+        snapshot
+    } else {
+        match http.state(200).await {
+            Ok(snapshot) => {
+                let mut state = state.lock().expect("execution state poisoned");
+                state.state_cache = Some((Instant::now(), snapshot.clone()));
+                state.query_order_failures = 0;
+                state.query_order_backoff_until = None;
+                snapshot
+            }
+            Err(error) => {
+                let mut state = state.lock().expect("execution state poisoned");
+                state.query_order_failures = state.query_order_failures.saturating_add(1);
+                let delay = Duration::from_secs(1)
+                    .saturating_mul(1u32 << state.query_order_failures.min(5))
+                    .min(Duration::from_secs(30));
+                state.query_order_backoff_until = Some(Instant::now() + delay);
+                if state.query_order_failures == 1 || state.query_order_failures.is_multiple_of(20)
+                {
+                    log::warn!(
+                        "query_order state unavailable ({} consecutive): {error}",
+                        state.query_order_failures
+                    );
+                } else {
+                    log::debug!("query_order state unavailable: {error}");
+                }
+                return Ok(None);
+            }
+        }
+    };
     let Some(desk_order) = state_snapshot
         .orders
         .items
@@ -1567,16 +1624,29 @@ async fn wait_for_intent(
     operation: IntentOperation,
     previous_sequence: Option<u64>,
 ) -> Result<OrderIntentResponse> {
-    // Keep the venue-write lock holder bounded. A genuinely unresolved intent
-    // is retried by the strategy instead of monopolizing the perp venue.
-    for _ in 0..50 {
-        let intent = http.order_intent(intent_id).await?;
+    // Keep the venue-write lock holder bounded to a real 5 second deadline.
+    // A genuinely unresolved intent is retried by the strategy instead of
+    // monopolizing the venue lock.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("intent {intent_id} did not complete within 5 seconds");
+        }
+        let intent = match tokio::time::timeout(remaining, http.order_intent(intent_id)).await {
+            Ok(Ok(intent)) => intent,
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => bail!("intent {intent_id} did not complete within 5 seconds"),
+        };
         if intent_complete(&intent, operation, previous_sequence) {
             return Ok(intent);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("intent {intent_id} did not complete within 5 seconds");
+        }
+        tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
     }
-    bail!("intent {intent_id} did not complete within 5 seconds")
 }
 
 async fn wait_for_amend_event(state: &SharedState, sequence: u64, timeout: Duration) -> bool {
@@ -1657,7 +1727,7 @@ async fn poll_execution_state(
                 }
             }
             _ = orphan_interval.tick(), if sweep_orphans => {
-                if let Err(error) = sweep_untracked_orders(http.clone(), Arc::clone(&state)).await {
+                if let Err(error) = sweep_untracked_orders(http.clone(), &emitter, Arc::clone(&state)).await {
                     log::debug!("orphan sweep failed: {error}");
                 }
             }
@@ -1720,8 +1790,60 @@ async fn poll_execution_state(
     }
 }
 
-async fn sweep_untracked_orders(http: DemoHttpClient, state: SharedState) -> Result<()> {
+async fn sweep_untracked_orders(
+    http: DemoHttpClient,
+    emitter: &ExecutionEventEmitter,
+    state: SharedState,
+) -> Result<()> {
     let venue_state = http.state(50).await?;
+    let venue_sequences: HashSet<u64> = venue_state
+        .orders
+        .items
+        .iter()
+        .map(|desk_order| desk_order.order.sequence)
+        .collect();
+    let now = Instant::now();
+    let stale_local: Vec<(ClientOrderId, OrderAny, VenueOrderId)> = {
+        let state = state.lock().expect("execution state poisoned");
+        state
+            .orders
+            .iter()
+            .filter_map(|(client_order_id, context)| {
+                if !context.accepted || context.pending_amend {
+                    return None;
+                }
+                let venue_order_id = context.venue_order_id?;
+                let sequence = venue_order_id.as_str().parse::<u64>().ok()?;
+                if venue_sequences.contains(&sequence)
+                    || now.duration_since(context.updated_at) < Duration::from_secs(10)
+                {
+                    return None;
+                }
+                Some((*client_order_id, context.order.clone(), venue_order_id))
+            })
+            .collect()
+    };
+    let mut local_closed = 0usize;
+    for (client_order_id, order, venue_order_id) in stale_local {
+        let removed = {
+            let mut state = state.lock().expect("execution state poisoned");
+            state
+                .sequences
+                .retain(|_, mapped| *mapped != client_order_id);
+            state.orders.remove(&client_order_id)
+        };
+        if removed.is_some() {
+            emitter.emit_order_canceled(
+                &order,
+                Some(venue_order_id),
+                get_atomic_clock_realtime().get_time_ns(),
+            );
+            local_closed += 1;
+        }
+    }
+    if local_closed > 0 {
+        log::warn!("orphan sweep closed {local_closed} local orders missing from venue");
+    }
     let tracked: HashSet<u64> = {
         let state = state.lock().expect("execution state poisoned");
         state.sequences.keys().copied().collect()
@@ -1847,6 +1969,7 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
                     return;
                 }
                 context.last_event_id = Some(event_id);
+                context.updated_at = Instant::now();
                 let order = context.order.clone();
                 let venue_order_id = context.venue_order_id;
                 match event.kind.as_str() {
@@ -1994,6 +2117,7 @@ fn fill_action(
         return Vec::new();
     }
     context.last_event_id = Some(event_id);
+    context.updated_at = Instant::now();
     let Some(venue_order_id) = context.venue_order_id else {
         log::debug!("fill ignored: no venue order ID for {client_order_id}");
         return Vec::new();
@@ -2323,6 +2447,7 @@ mod tests {
                 pending_amend: false,
                 amend_token: 0,
                 last_event_id: None,
+                updated_at: Instant::now(),
             },
         );
         let mut emitter = ExecutionEventEmitter::new(
@@ -2379,6 +2504,7 @@ mod tests {
                 pending_amend: true,
                 amend_token: 1,
                 last_event_id: None,
+                updated_at: Instant::now(),
             },
         );
         let event: MatchEvent = serde_json::from_value(serde_json::json!({
@@ -2438,6 +2564,7 @@ mod tests {
                 pending_amend: false,
                 amend_token: 0,
                 last_event_id: None,
+                updated_at: Instant::now(),
             },
         );
         let event: MatchEvent = serde_json::from_value(serde_json::json!({

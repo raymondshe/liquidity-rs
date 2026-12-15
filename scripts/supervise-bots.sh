@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Supervise the spot maker, perp maker, and trade simulator.
+# Restarts any exited child and rotates oversized logs on restart.
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT" || exit 1
+
+PIDFILE="${TMPDIR:-/tmp}/liquidity-rs-bots-supervisor.pid"
+if [ -f "$PIDFILE" ]; then
+  old_pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+  if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    echo "supervisor already running pid=$old_pid"
+    exit 0
+  fi
+fi
+echo $$ > "$PIDFILE"
+
+PIDS=()
+cleanup() {
+  trap - TERM INT EXIT
+  for pid in "${PIDS[@]:-}"; do
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  done
+  rm -f "$PIDFILE"
+  exit 0
+}
+trap cleanup TERM INT EXIT
+
+rotate_if_large() {
+  local log="$1"
+  local size
+  size="$(stat -f%z "$log" 2>/dev/null || stat -c%s "$log" 2>/dev/null || echo 0)"
+  if [ "$size" -gt 52428800 ]; then
+    mv -f "$log" "$log.1"
+  fi
+}
+
+supervise() {
+  local name="$1"
+  local log="$2"
+  shift 2
+  while true; do
+    rotate_if_large "$log"
+    printf '[%s] supervisor starting %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" >> "$log"
+    "$@" >> "$log" 2>&1
+    code=$?
+    printf '[%s] supervisor: %s exited code=%s; restarting in 2s\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$code" >> "$log"
+    sleep 2
+  done
+}
+
+supervise spot-mm liquidity-rs.log \
+  env DEMO_USER_ID=1 MM_TRADING_ENABLED=true LIQUIDITY_LOG_LEVEL=info \
+  ./target/debug/liquidity-rs &
+PIDS+=("$!")
+
+supervise perp-mm liquidity-rs-perp.log \
+  env DEMO_USER_ID=1 DEMO_TARGET=btcusdt-perp MM_TRADING_ENABLED=true \
+  MM_ORDER_SIZE=0.001 MM_MAX_POSITION=0.05 MM_HALF_SPREAD=10 \
+  MM_INVENTORY_SKEW=200 MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=2 \
+  MM_DEPTH_SIZE_GROWTH=1.35 MM_DEPTH_SIZE_JITTER=0.15 MM_DEPTH_REFRESH_MS=4000 \
+  MM_REQUOTE_INTERVAL_MS=500 LIQUIDITY_LOG_LEVEL=info \
+  ./target/debug/liquidity-rs &
+PIDS+=("$!")
+
+supervise trade-sim trade-sim.log \
+  env SIM_ASSETS=spot,perp SIM_USER_ID=2 SIM_TRADING_ENABLED=true \
+  SIM_SPOT_SIZE=1 SIM_PERP_SIZE=0.001 SIM_PERP_LEVERAGE=5 \
+  SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
+  ./target/debug/trade_sim &
+PIDS+=("$!")
+
+wait

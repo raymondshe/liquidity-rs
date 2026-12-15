@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Result, bail};
 use std::io::Write;
 
-const STALE_AFTER: Duration = Duration::from_secs(90);
+const STALE_AFTER: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Cross-process lock for serializing perpetual venue writes.
