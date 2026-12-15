@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Domain
-- Rust-native liquidity provider for `matchengine-raft`: currently local GBP/USD spot; perpetuals, options, and external hedging are not implemented.
+- Rust-native liquidity provider for `matchengine-raft`: local GBP/USD spot, BTC/USDT perpetual and QQQ options; external hedging is not implemented.
 - Uses NautilusTrader **0.69.0** with out-of-tree Rust factories. Pin every Nautilus crate identically; `develop` is newer and incompatible.
 
 ## Toolchain and verification
@@ -38,6 +38,8 @@
 - `src/quoting.rs`: pure ladder construction, position/balance caps, and unit tests.
 - `src/strategy.rs`: multi-level post-only depth ladder, amend-in-place, inventory skew, bounded random walk over depth sizes/gaps, cancel-on-stop.
 - `src/reference.rs`: shared mark price for perpetual fair value, with a 15s staleness bound.
-- `src/options/`: standalone QQQ options market maker (chain discovery, mark-driven quoting, margin budget, native options order API).
+- `src/options/`: standalone QQQ options market maker (automatic expiry discovery and rotation, mark-driven quoting, margin budget, native options order API).
 - `src/bin/options_mm.rs`: options engine entry point.
+- `src/trade_sim.rs`: BFF-only volume simulator for spot, perpetual and options, taking at the live best bid/ask.
+- `src/bin/trade_sim.rs`: trade simulator entry point.
 - `src/main.rs`: environment bootstrap and `LiveNode` wiring.

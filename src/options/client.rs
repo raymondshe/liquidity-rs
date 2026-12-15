@@ -305,6 +305,19 @@ pub fn is_not_trading(error: &OptionsError) -> bool {
     )
 }
 
+/// A delisted or settled expiry reports `unknown options target` (404). The
+/// engine uses this to move its overview read to the current front chain.
+pub fn is_unknown_contract(error: &OptionsError) -> bool {
+    matches!(
+        error,
+        OptionsError::Api { status, message }
+            if *status == StatusCode::NOT_FOUND.as_u16()
+                && (message.contains("unknown options")
+                    || message.contains("unknown contract")
+                    || message.contains("contract_not_found"))
+    )
+}
+
 pub fn is_unknown_order(error: &OptionsError) -> bool {
     matches!(
         error,

@@ -1,0 +1,1763 @@
+//! BFF-only trade simulator for spot, perpetual and options.
+//!
+//! Every cycle the simulator reads each product's live order book from the
+//! BFF, places a marketable IOC limit order at the opposite best quote (buy at
+//! the best ask, sell at the best bid), and logs the outcome. Spot alternates
+//! buys and sells; perpetual and options manage their position so they open
+//! and close rather than accumulating unbounded inventory.
+
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use log::{debug, info, warn};
+use reqwest::Client;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::time::MissedTickBehavior;
+
+use crate::options::model::ExchangeInfo;
+
+const DEFAULT_ASSET_LIST: &str = "spot,perp,options";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asset {
+    Spot,
+    Perp,
+    Options,
+}
+
+impl Asset {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Perp => "perp",
+            Self::Options => "options",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "spot" => Ok(Self::Spot),
+            "perp" | "perpetual" => Ok(Self::Perp),
+            "options" | "option" => Ok(Self::Options),
+            other => bail!("invalid SIM_ASSETS entry {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SimConfig {
+    rest_url: String,
+    user_id: u64,
+    assets: Vec<Asset>,
+    interval_ms: u64,
+    trading_enabled: bool,
+    order_wait_ms: u64,
+    book_depth: u16,
+    spot_target: String,
+    spot_size: Decimal,
+    spot_maker_user: u64,
+    take_full_level: bool,
+    perp_target: String,
+    perp_size: Decimal,
+    perp_leverage: u32,
+    options_underlying: String,
+    options_contracts: Vec<String>,
+    options_size: Decimal,
+    options_leverage: u32,
+    options_fund_usd: Decimal,
+    options_min_collateral: Decimal,
+    funding_wait_ms: u64,
+    max_option_attempts: usize,
+    max_cycles: u64,
+}
+
+impl SimConfig {
+    fn from_env() -> Result<Self> {
+        let assets = parse_assets(&env_or("SIM_ASSETS", DEFAULT_ASSET_LIST))?;
+        let config = Self {
+            rest_url: env_or("SIM_REST_URL", "http://127.0.0.1:8080"),
+            user_id: parse_env("SIM_USER_ID", "2")?,
+            assets,
+            interval_ms: parse_env("SIM_INTERVAL_MS", "1000")?,
+            trading_enabled: parse_bool_env("SIM_TRADING_ENABLED", true)?,
+            order_wait_ms: parse_env("SIM_ORDER_WAIT_MS", "2000")?,
+            book_depth: parse_env("SIM_BOOK_DEPTH", "5")?,
+            spot_target: env_or("SIM_SPOT_TARGET", "gbpusd"),
+            spot_size: parse_env("SIM_SPOT_SIZE", "1")?,
+            spot_maker_user: parse_env("SIM_SPOT_MAKER_USER", "3")?,
+            take_full_level: parse_bool_env("SIM_TAKE_FULL_LEVEL", true)?,
+            perp_target: env_or("SIM_PERP_TARGET", "btcusdt-perp"),
+            perp_size: parse_env("SIM_PERP_SIZE", "0.001")?,
+            perp_leverage: parse_env("SIM_PERP_LEVERAGE", "5")?,
+            options_underlying: env_or("SIM_OPTIONS_UNDERLYING", "QQQ"),
+            options_contracts: parse_list_env("SIM_OPTIONS_CONTRACTS"),
+            options_size: parse_env("SIM_OPTIONS_SIZE", "1")?,
+            options_leverage: parse_env("SIM_OPTIONS_LEVERAGE", "5")?,
+            options_fund_usd: parse_env("SIM_OPTIONS_FUND_USD", "100000")?,
+            options_min_collateral: parse_env("SIM_OPTIONS_MIN_COLLATERAL", "10000")?,
+            funding_wait_ms: parse_env("SIM_FUND_WAIT_MS", "15000")?,
+            max_option_attempts: parse_env("SIM_MAX_OPTION_ATTEMPTS", "16")?,
+            max_cycles: parse_env("SIM_MAX_CYCLES", "0")?,
+        };
+        if config.interval_ms == 0
+            || config.book_depth == 0
+            || config.order_wait_ms == 0
+            || config.max_option_attempts == 0
+            || config.spot_size <= Decimal::ZERO
+            || config.perp_size <= Decimal::ZERO
+            || config.options_size <= Decimal::ZERO
+            || config.perp_leverage == 0
+            || config.options_leverage == 0
+            || config.options_fund_usd < Decimal::ZERO
+            || config.options_min_collateral < Decimal::ZERO
+        {
+            bail!("invalid trade simulator configuration");
+        }
+        Ok(config)
+    }
+
+    fn has(&self, asset: Asset) -> bool {
+        self.assets.contains(&asset)
+    }
+}
+
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn parse_list_env(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn parse_assets(value: &str) -> Result<Vec<Asset>> {
+    let mut assets = Vec::new();
+    for part in value.split(',') {
+        if part.trim().is_empty() {
+            continue;
+        }
+        let asset = Asset::parse(part)?;
+        if !assets.contains(&asset) {
+            assets.push(asset);
+        }
+    }
+    if assets.is_empty() {
+        bail!("SIM_ASSETS must enable at least one of spot, perp, options");
+    }
+    Ok(assets)
+}
+
+fn parse_env<T>(name: &str, default: &str) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    std::env::var(name)
+        .unwrap_or_else(|_| default.to_string())
+        .parse()
+        .with_context(|| format!("invalid {name}"))
+}
+
+fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => bail!("invalid {name}; expected true/false"),
+        },
+        Err(_) => Ok(default),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Buy,
+    Sell,
+}
+
+impl Side {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Buy => "Buy",
+            Self::Sell => "Sell",
+        }
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Buy => Self::Sell,
+            Self::Sell => Self::Buy,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BookQuote {
+    best_bid: Decimal,
+    best_ask: Decimal,
+    bid_volume: Decimal,
+    ask_volume: Decimal,
+    price_tick: Decimal,
+    qty_step: Decimal,
+    symbol_id: u64,
+    quote_asset: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TradePlan {
+    side: Side,
+    price: Decimal,
+    quantity: Decimal,
+    reduce_only: bool,
+}
+
+#[derive(Deserialize)]
+struct StateView {
+    #[serde(default)]
+    symbol: Option<SymbolState>,
+    #[serde(default)]
+    book: Option<BookSnap>,
+}
+
+#[derive(Deserialize)]
+struct SymbolState {
+    config: SymbolConfigState,
+}
+
+#[derive(Deserialize)]
+struct SymbolConfigState {
+    #[serde(default)]
+    symbol_id: u64,
+    #[serde(default)]
+    price_tick: String,
+    #[serde(default)]
+    base_lot: String,
+    #[serde(default)]
+    quote_asset: Option<AssetCode>,
+}
+
+#[derive(Deserialize)]
+struct AssetCode {
+    #[serde(default)]
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct BookSnap {
+    #[serde(default)]
+    depth: DepthSnap,
+}
+
+#[derive(Deserialize, Default)]
+struct DepthSnap {
+    #[serde(default)]
+    bids: Vec<LevelSnap>,
+    #[serde(default)]
+    asks: Vec<LevelSnap>,
+}
+
+#[derive(Deserialize)]
+struct LevelSnap {
+    price: String,
+    #[serde(default)]
+    volume: String,
+}
+
+fn parse_state_quote(state: &StateView) -> Option<BookQuote> {
+    let symbol = state.symbol.as_ref()?;
+    let config = &symbol.config;
+    let qty_step: Decimal = config
+        .base_lot
+        .parse()
+        .ok()
+        .filter(|value| *value > Decimal::ZERO)?;
+    let price_tick: Decimal = config
+        .price_tick
+        .parse()
+        .ok()
+        .filter(|value| *value > Decimal::ZERO)?;
+    let book = state.book.as_ref()?;
+    let mut best_bid = Decimal::ZERO;
+    let mut bid_volume = Decimal::ZERO;
+    for level in &book.depth.bids {
+        let Ok(price) = level.price.parse::<Decimal>() else {
+            continue;
+        };
+        if price > best_bid {
+            best_bid = price;
+            bid_volume = level.volume.parse().unwrap_or(Decimal::ZERO);
+        }
+    }
+    let mut best_ask = Decimal::ZERO;
+    let mut ask_volume = Decimal::ZERO;
+    for level in &book.depth.asks {
+        let Ok(price) = level.price.parse::<Decimal>() else {
+            continue;
+        };
+        if best_ask == Decimal::ZERO || price < best_ask {
+            best_ask = price;
+            ask_volume = level.volume.parse().unwrap_or(Decimal::ZERO);
+        }
+    }
+    let quote_asset = config
+        .quote_asset
+        .as_ref()
+        .map(|asset| asset.code.clone())
+        .filter(|code| !code.is_empty())
+        .unwrap_or_else(|| "USD".to_string());
+    Some(BookQuote {
+        best_bid,
+        best_ask,
+        bid_volume,
+        ask_volume,
+        price_tick,
+        qty_step,
+        symbol_id: config.symbol_id,
+        quote_asset,
+    })
+}
+
+fn cap_quantity(
+    desired: Decimal,
+    level_volume: Decimal,
+    step: Decimal,
+    take_full_level: bool,
+) -> Option<Decimal> {
+    if desired <= Decimal::ZERO || step <= Decimal::ZERO {
+        return None;
+    }
+    let available = if level_volume <= Decimal::ZERO {
+        desired
+    } else if take_full_level {
+        level_volume
+    } else {
+        desired.min(level_volume)
+    };
+    let quantity = (available / step).floor() * step;
+    (quantity >= step).then_some(quantity)
+}
+
+/// Plan the passive half of a self-contained spot round trip: one tick inside
+/// the live spread, on the side the taker is about to hit. Keeping both legs
+/// inside the simulator avoids filling a fast-amending maker order while an
+/// amend is in flight.
+fn plan_spot_maker(taker_side: Side, quote: &BookQuote, size: Decimal) -> Option<TradePlan> {
+    if quote.best_bid <= Decimal::ZERO
+        || quote.best_ask <= quote.best_bid
+        || quote.price_tick <= Decimal::ZERO
+    {
+        return None;
+    }
+    let (side, price) = match taker_side {
+        Side::Buy => (Side::Sell, quote.best_ask - quote.price_tick),
+        Side::Sell => (Side::Buy, quote.best_bid + quote.price_tick),
+    };
+    if price <= quote.best_bid || price >= quote.best_ask {
+        return None;
+    }
+    let quantity = cap_quantity(size, Decimal::ZERO, quote.qty_step, false)?;
+    Some(TradePlan {
+        side,
+        price,
+        quantity,
+        reduce_only: false,
+    })
+}
+
+/// Build the next taker leg from the live position and BBO. `allow_short`
+/// enables alternating long/short opens for perpetuals; options pass false so
+/// the taker only opens a long and closes it with a reduce-only sell.
+fn plan_position_trade(
+    quote: &BookQuote,
+    position: Decimal,
+    next_side: Side,
+    size: Decimal,
+    allow_short: bool,
+    take_full_level: bool,
+) -> Option<TradePlan> {
+    if quote.best_bid <= Decimal::ZERO || quote.best_ask <= Decimal::ZERO {
+        return None;
+    }
+    let (side, price, level_volume, desired, reduce_only) = if position > Decimal::ZERO {
+        (
+            Side::Sell,
+            quote.best_bid,
+            quote.bid_volume,
+            size.min(position),
+            true,
+        )
+    } else if position < Decimal::ZERO {
+        (
+            Side::Buy,
+            quote.best_ask,
+            quote.ask_volume,
+            size.min(-position),
+            true,
+        )
+    } else {
+        let side = if allow_short { next_side } else { Side::Buy };
+        let (price, level_volume) = match side {
+            Side::Buy => (quote.best_ask, quote.ask_volume),
+            Side::Sell => (quote.best_bid, quote.bid_volume),
+        };
+        (side, price, level_volume, size, false)
+    };
+    if price <= Decimal::ZERO {
+        return None;
+    }
+    let quantity = cap_quantity(
+        desired,
+        level_volume,
+        quote.qty_step,
+        take_full_level && !reduce_only,
+    )?;
+    Some(TradePlan {
+        side,
+        price,
+        quantity,
+        reduce_only,
+    })
+}
+
+fn fmt_decimal(value: Decimal) -> String {
+    value.normalize().to_string()
+}
+
+fn normalized_state(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn is_terminal_state(state: &str) -> bool {
+    matches!(
+        normalized_state(state).as_str(),
+        "filled" | "cancelled" | "canceled" | "rejected" | "expired" | "unknown"
+    )
+}
+
+fn is_filled_state(state: &str) -> bool {
+    normalized_state(state).contains("filled")
+}
+
+fn symbol_matches_underlying(symbol: &str, symbol_underlying: &str, underlying: &str) -> bool {
+    let prefix = format!("{underlying}-");
+    symbol.starts_with(&prefix)
+        || symbol_underlying.eq_ignore_ascii_case(underlying)
+        || symbol_underlying.eq_ignore_ascii_case(&format!("{underlying}USD"))
+}
+
+fn json_decimal(value: &Value) -> Decimal {
+    if let Some(text) = value.as_str() {
+        return text.parse().unwrap_or(Decimal::ZERO);
+    }
+    value
+        .to_string()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO)
+}
+
+fn json_field_decimal(object: &Value, key: &str) -> Decimal {
+    object.get(key).map(json_decimal).unwrap_or(Decimal::ZERO)
+}
+
+fn json_path_decimal(value: &Value, pointer: &str) -> Decimal {
+    value
+        .pointer(pointer)
+        .map(json_decimal)
+        .unwrap_or(Decimal::ZERO)
+}
+
+fn json_id(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(ToOwned::to_owned)
+        .or_else(|| value.as_u64().map(|id| id.to_string()))
+}
+
+fn extract_option_state(value: &Value) -> Option<&str> {
+    value
+        .get("state")
+        .and_then(Value::as_str)
+        .or_else(|| value.pointer("/order/state").and_then(Value::as_str))
+        .or_else(|| value.pointer("/order/order/state").and_then(Value::as_str))
+}
+
+#[derive(Clone)]
+struct Bff {
+    client: Client,
+    base_url: String,
+}
+
+impl Bff {
+    fn new(base_url: &str) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent(concat!(
+                "liquidity-rs-trade-sim/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()?;
+        Ok(Self {
+            client,
+            base_url: base_url.trim_end_matches('/').to_string(),
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_string()
+        } else {
+            format!("{}{}", self.base_url, path)
+        }
+    }
+
+    async fn decode(response: reqwest::Response) -> Result<Value> {
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            let message = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .or_else(|| value.get("message").and_then(Value::as_str))
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+            bail!("BFF error ({status}): {message}");
+        }
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn get_value(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
+        let response = self.client.get(self.url(path)).query(query).send().await?;
+        Self::decode(response).await
+    }
+
+    async fn get_typed<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T> {
+        Ok(serde_json::from_value(self.get_value(path, query).await?)?)
+    }
+
+    async fn post_value<B: Serialize>(&self, path: &str, body: &B) -> Result<Value> {
+        let response = self
+            .client
+            .post(self.url(path))
+            .header("X-Demo-Action", "submit")
+            .json(body)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    async fn state(&self, target: &str, depth: u16, user_id: u64) -> Result<StateView> {
+        self.get_typed(
+            "/demo/api/state",
+            &[
+                ("depth", depth.to_string()),
+                ("target", target.to_string()),
+                ("user_id", user_id.to_string()),
+            ],
+        )
+        .await
+    }
+
+    async fn exchange_info(&self) -> Result<ExchangeInfo> {
+        self.get_typed("/eapi/v1/exchangeInfo", &[]).await
+    }
+
+    async fn perp_position(&self, target: &str, user_id: u64) -> Result<Decimal> {
+        let value = self
+            .get_value(
+                "/demo/api/perp/positions",
+                &[
+                    ("target", target.to_string()),
+                    ("user_id", user_id.to_string()),
+                ],
+            )
+            .await?;
+        let rows = value
+            .as_array()
+            .cloned()
+            .or_else(|| value.get("positions").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut total = Decimal::ZERO;
+        for row in rows {
+            if let Some(position) = row.get("position") {
+                total += json_field_decimal(position, "size");
+            }
+        }
+        Ok(total)
+    }
+
+    async fn options_position(
+        &self,
+        user_id: u64,
+        symbol: &str,
+        contract_id: u64,
+    ) -> Result<Decimal> {
+        let value = self
+            .get_value(
+                "/options/v1/positions",
+                &[
+                    ("user_id", user_id.to_string()),
+                    ("symbol", symbol.to_string()),
+                ],
+            )
+            .await?;
+        let rows = value
+            .as_array()
+            .cloned()
+            .or_else(|| value.get("positions").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut total = Decimal::ZERO;
+        for row in rows {
+            let Some(position) = row.get("position") else {
+                continue;
+            };
+            let id = position
+                .get("contract")
+                .and_then(|value| {
+                    value
+                        .as_u64()
+                        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                })
+                .unwrap_or(0);
+            if id == contract_id {
+                total += json_field_decimal(position, "size");
+            }
+        }
+        Ok(total)
+    }
+
+    async fn options_available(&self, user_id: u64, symbol: &str) -> Result<Decimal> {
+        let value = self
+            .get_value(
+                "/options/v1/account",
+                &[
+                    ("user_id", user_id.to_string()),
+                    ("symbol", symbol.to_string()),
+                ],
+            )
+            .await?;
+        Ok(json_path_decimal(&value, "/account/available"))
+    }
+
+    async fn asset_free(&self, target: &str, user_id: u64, asset: &str) -> Result<Decimal> {
+        let value = self
+            .get_value(
+                "/demo/api/assets",
+                &[
+                    ("target", target.to_string()),
+                    ("user_id", user_id.to_string()),
+                ],
+            )
+            .await?;
+        let rows = value
+            .get("balances")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for row in rows {
+            if row.get("asset").and_then(Value::as_str) == Some(asset) {
+                return Ok(json_field_decimal(&row, "free"));
+            }
+        }
+        Ok(Decimal::ZERO)
+    }
+
+    async fn transfer_spot_to_options(
+        &self,
+        user_id: u64,
+        target: &str,
+        amount: Decimal,
+        client_transfer_id: &str,
+    ) -> Result<()> {
+        let body = json!({
+            "user_id": user_id,
+            "target": target,
+            "from": "spot",
+            "to": "options",
+            "amount": fmt_decimal(amount),
+            "client_transfer_id": client_transfer_id,
+        });
+        self.post_value("/demo/api/wallet/transfer", &body).await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn place_spot_perp(
+        &self,
+        config: &SimConfig,
+        target: &str,
+        side: Side,
+        price: Decimal,
+        quantity: Decimal,
+        leverage: Option<u32>,
+        reduce_only: bool,
+        client_order_id: String,
+    ) -> Result<String> {
+        let mut body = json!({
+            "side": side.as_str(),
+            "user_id": config.user_id,
+            "target": target,
+            "type": "Limit",
+            "tif": "IOC",
+            "price": fmt_decimal(price),
+            "volume": fmt_decimal(quantity),
+            "volume_unit": "base",
+            "post_only": false,
+            "maker_fee_rate": "0",
+            "taker_fee_rate": "0",
+            "client_order_id": client_order_id,
+        });
+        if let Some(leverage) = leverage {
+            body["leverage"] = json!(leverage);
+            body["reduce_only"] = json!(reduce_only);
+        }
+        let response = self.post_value("/demo/api/orders", &body).await?;
+        if let Some(error) = response.get("error").and_then(Value::as_str) {
+            bail!("order rejected: {error}");
+        }
+        if let Some(state) = response.get("state").and_then(Value::as_str)
+            && is_terminal_state(state)
+        {
+            return Ok(state.to_string());
+        }
+        let status_path = if let Some(url) = response
+            .get("status_url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+        {
+            url.to_string()
+        } else if let Some(intent_id) = response
+            .get("intent_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            format!("/demo/api/orders/{intent_id}?target={target}")
+        } else if response.get("sequence").is_some() {
+            let filled = response
+                .get("events")
+                .and_then(Value::as_array)
+                .is_some_and(|events| !events.is_empty());
+            return Ok(if filled {
+                "filled".to_string()
+            } else {
+                response
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("accepted")
+                    .to_string()
+            });
+        } else {
+            return Ok(response
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("accepted")
+                .to_string());
+        };
+        let deadline = Instant::now() + Duration::from_millis(config.order_wait_ms);
+        let mut last = response
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("pending_submit")
+            .to_string();
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match self.get_value(&status_path, &[]).await {
+                Ok(status) => {
+                    if let Some(state) = status.get("state").and_then(Value::as_str) {
+                        last = state.to_string();
+                    }
+                    if is_terminal_state(&last) {
+                        return Ok(last);
+                    }
+                }
+                Err(error) => debug!("order status poll {status_path}: {error}"),
+            }
+        }
+        Ok(last)
+    }
+
+    async fn place_spot_maker(
+        &self,
+        config: &SimConfig,
+        target: &str,
+        side: Side,
+        price: Decimal,
+        quantity: Decimal,
+        client_order_id: String,
+    ) -> Result<(String, Option<u64>)> {
+        let body = json!({
+            "side": side.as_str(),
+            "user_id": config.spot_maker_user,
+            "target": target,
+            "type": "Limit",
+            "tif": "GTC",
+            "price": fmt_decimal(price),
+            "volume": fmt_decimal(quantity),
+            "volume_unit": "base",
+            "post_only": true,
+            "maker_fee_rate": "0",
+            "taker_fee_rate": "0",
+            "client_order_id": client_order_id,
+        });
+        let response = self.post_value("/demo/api/orders", &body).await?;
+        if let Some(error) = response.get("error").and_then(Value::as_str) {
+            bail!("maker order rejected: {error}");
+        }
+        let status_path = response
+            .get("status_url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                response
+                    .get("intent_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(|intent_id| format!("/demo/api/orders/{intent_id}?target={target}"))
+            });
+        let mut state = response
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("pending_submit")
+            .to_string();
+        let mut sequence = response
+            .get("engine_sequence")
+            .and_then(Value::as_u64)
+            .or_else(|| response.get("sequence").and_then(Value::as_u64));
+        let Some(status_path) = status_path else {
+            return Ok((state, sequence));
+        };
+        let deadline = Instant::now() + Duration::from_millis(config.order_wait_ms);
+        while Instant::now() < deadline {
+            if state.eq_ignore_ascii_case("open") && sequence.is_some() {
+                return Ok((state, sequence));
+            }
+            if is_terminal_state(&state) {
+                return Ok((state, sequence));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match self.get_value(&status_path, &[]).await {
+                Ok(status) => {
+                    if let Some(value) = status.get("state").and_then(Value::as_str) {
+                        state = value.to_string();
+                    }
+                    if let Some(value) = status.get("engine_sequence").and_then(Value::as_u64) {
+                        sequence = Some(value);
+                    }
+                }
+                Err(error) => debug!("maker status poll {status_path}: {error}"),
+            }
+        }
+        Ok((state, sequence))
+    }
+
+    async fn cancel_spot_order(
+        &self,
+        user_id: u64,
+        target: &str,
+        side: Side,
+        price: Decimal,
+        sequence: u64,
+    ) -> Result<()> {
+        let body = json!({
+            "user_id": user_id,
+            "target": target,
+            "side": side.as_str(),
+            "price": fmt_decimal(price),
+            "sequence": sequence,
+            "client_request_id": format!("trade-sim-cancel-{}-{sequence}", now_ms()),
+        });
+        self.post_value("/demo/api/orders/cancel", &body).await?;
+        Ok(())
+    }
+
+    async fn place_option(
+        &self,
+        config: &SimConfig,
+        symbol: &str,
+        plan: &TradePlan,
+        client_order_id: String,
+    ) -> Result<String> {
+        let body = json!({
+            "user_id": config.user_id,
+            "target": symbol,
+            "side": plan.side.as_str(),
+            "price": fmt_decimal(plan.price),
+            "volume": fmt_decimal(plan.quantity),
+            "margin_mode": "standard",
+            "leverage": config.options_leverage,
+            "tif": "IOC",
+            "post_only": false,
+            "reduce_only": plan.reduce_only,
+            "client_order_id": client_order_id,
+            "wait_ms": 0,
+        });
+        let response = self.post_value("/options/v1/orders", &body).await?;
+        if let Some(error) = response.get("error").and_then(Value::as_str) {
+            bail!("options order rejected: {error}");
+        }
+        if let Some(state) = extract_option_state(&response)
+            && is_terminal_state(state)
+        {
+            return Ok(state.to_string());
+        }
+        let order_id = response
+            .get("order_id")
+            .or_else(|| response.get("intent_id"))
+            .or_else(|| response.get("id"))
+            .and_then(json_id);
+        let Some(order_id) = order_id else {
+            let state = extract_option_state(&response)
+                .unwrap_or("accepted")
+                .to_string();
+            return Ok(state);
+        };
+        let status_path = format!("/options/v1/orders/{order_id}?target={symbol}");
+        let deadline = Instant::now() + Duration::from_millis(config.order_wait_ms);
+        let mut last = extract_option_state(&response)
+            .unwrap_or("pending")
+            .to_string();
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match self.get_value(&status_path, &[]).await {
+                Ok(status) => {
+                    if let Some(state) = extract_option_state(&status) {
+                        last = state.to_string();
+                    }
+                    if is_terminal_state(&last) {
+                        return Ok(last);
+                    }
+                }
+                Err(error) => debug!("options order status poll {status_path}: {error}"),
+            }
+        }
+        Ok(last)
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    placed: u64,
+    filled: u64,
+    skipped: u64,
+    errors: u64,
+}
+
+struct Simulator {
+    config: SimConfig,
+    bff: Bff,
+    seq: u64,
+    spot_next: Side,
+    perp_next: Side,
+    options_contracts: Vec<String>,
+    options_cursor: usize,
+    options_quote_asset: String,
+    last_fund_check: Instant,
+    stats: Stats,
+    cycle: u64,
+}
+
+impl Simulator {
+    fn new(config: SimConfig, bff: Bff) -> Self {
+        Self {
+            config,
+            bff,
+            seq: 0,
+            spot_next: Side::Buy,
+            perp_next: Side::Buy,
+            options_contracts: Vec::new(),
+            options_cursor: 0,
+            options_quote_asset: "USD".to_string(),
+            last_fund_check: Instant::now(),
+            stats: Stats::default(),
+            cycle: 0,
+        }
+    }
+
+    async fn startup(&mut self) -> Result<()> {
+        info!(
+            "trade simulator: url={} user={} assets={:?} interval_ms={} trading_enabled={}",
+            self.config.rest_url,
+            self.config.user_id,
+            self.config
+                .assets
+                .iter()
+                .map(|asset| asset.as_str())
+                .collect::<Vec<_>>(),
+            self.config.interval_ms,
+            self.config.trading_enabled
+        );
+        if self.config.has(Asset::Options) {
+            self.refresh_options_contracts().await;
+            if self.config.trading_enabled
+                && let Err(error) = self.ensure_options_collateral().await
+            {
+                warn!("options collateral check failed: {error:#}");
+            }
+            info!(
+                "trade simulator options: {} trading contracts (first={:?})",
+                self.options_contracts.len(),
+                self.options_contracts.first()
+            );
+        }
+        Ok(())
+    }
+
+    async fn refresh_options_contracts(&mut self) {
+        let info = match self.bff.exchange_info().await {
+            Ok(info) => info,
+            Err(error) => {
+                debug!("unable to read options exchange info: {error}");
+                return;
+            }
+        };
+        let mut symbols: Vec<String> = info
+            .option_symbols
+            .into_iter()
+            .filter(|symbol| {
+                symbol_matches_underlying(
+                    &symbol.symbol,
+                    &symbol.underlying,
+                    &self.config.options_underlying,
+                )
+            })
+            .filter(|symbol| symbol.status.eq_ignore_ascii_case("trading"))
+            .map(|symbol| symbol.symbol)
+            .collect();
+        if !self.config.options_contracts.is_empty() {
+            let allowed: HashSet<&str> = self
+                .config
+                .options_contracts
+                .iter()
+                .map(String::as_str)
+                .collect();
+            symbols.retain(|symbol| allowed.contains(symbol.as_str()));
+        }
+        symbols.sort();
+        symbols.dedup();
+        if symbols != self.options_contracts {
+            let previous: HashSet<&str> =
+                self.options_contracts.iter().map(String::as_str).collect();
+            let next: HashSet<&str> = symbols.iter().map(String::as_str).collect();
+            let added = next.difference(&previous).count();
+            let dropped = previous.difference(&next).count();
+            info!(
+                "trade simulator options contracts: active={} added={added} dropped={dropped}",
+                symbols.len()
+            );
+            self.options_contracts = symbols;
+            if self.options_contracts.is_empty() {
+                self.options_cursor = 0;
+            } else {
+                self.options_cursor %= self.options_contracts.len();
+            }
+        }
+    }
+
+    async fn ensure_options_collateral(&mut self) -> Result<()> {
+        let Some(first) = self.options_contracts.first().cloned() else {
+            return Ok(());
+        };
+        let config = self.config.clone();
+        let available = self.bff.options_available(config.user_id, &first).await?;
+        if available >= config.options_min_collateral {
+            return Ok(());
+        }
+        if config.options_fund_usd <= Decimal::ZERO {
+            warn!(
+                "options collateral {available} below {} and funding is disabled",
+                config.options_min_collateral
+            );
+            return Ok(());
+        }
+        let state = self.bff.state(&first, 1, config.user_id).await?;
+        let quote_asset = parse_state_quote(&state)
+            .map(|quote| quote.quote_asset)
+            .unwrap_or_else(|| self.options_quote_asset.clone());
+        let spot_free = self
+            .bff
+            .asset_free(&config.spot_target, config.user_id, &quote_asset)
+            .await?;
+        let reserve = Decimal::from(1);
+        let amount = config
+            .options_fund_usd
+            .min((spot_free - reserve).max(Decimal::ZERO));
+        if amount <= Decimal::ZERO {
+            warn!(
+                "options collateral {available} below {} but spot {} free {quote_asset} is {spot_free}",
+                config.options_min_collateral, config.spot_target
+            );
+            return Ok(());
+        }
+        info!(
+            "funding options user {} with {amount} {quote_asset} from spot {} (available={available})",
+            config.user_id, config.spot_target
+        );
+        let transfer_id = format!("trade-sim-fund-{}", now_ms());
+        self.bff
+            .transfer_spot_to_options(config.user_id, &first, amount, &transfer_id)
+            .await
+            .with_context(|| "spot->options funding transfer")?;
+        let target = available + amount - Decimal::new(1, 2);
+        let deadline = Instant::now() + Duration::from_millis(config.funding_wait_ms);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match self.bff.options_available(config.user_id, &first).await {
+                Ok(now) if now >= target || now >= config.options_min_collateral => {
+                    info!("options collateral now available={now}");
+                    return Ok(());
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        warn!(
+            "options funding did not settle within {}ms",
+            config.funding_wait_ms
+        );
+        Ok(())
+    }
+
+    async fn step(&mut self) {
+        if self.config.has(Asset::Spot) {
+            self.trade_spot().await;
+        }
+        if self.config.has(Asset::Perp) {
+            self.trade_perp().await;
+        }
+        if self.config.has(Asset::Options) {
+            self.trade_options().await;
+        }
+        if self.cycle.is_multiple_of(10) {
+            info!(
+                "trade sim summary: placed={} filled={} skipped={} errors={} options_contracts={}",
+                self.stats.placed,
+                self.stats.filled,
+                self.stats.skipped,
+                self.stats.errors,
+                self.options_contracts.len()
+            );
+        }
+        self.cycle += 1;
+    }
+
+    async fn trade_spot(&mut self) {
+        let config = self.config.clone();
+        let state = match self
+            .bff
+            .state(&config.spot_target, config.book_depth, config.user_id)
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                debug!("spot state failed: {error}");
+                self.stats.errors += 1;
+                return;
+            }
+        };
+        let Some(quote) = parse_state_quote(&state) else {
+            self.stats.skipped += 1;
+            return;
+        };
+        let taker_side = self.spot_next;
+        let Some(plan) = plan_spot_maker(taker_side, &quote, config.spot_size) else {
+            self.stats.skipped += 1;
+            debug!(
+                "spot {}: no executable BBO bid={} ask={}",
+                config.spot_target, quote.best_bid, quote.best_ask
+            );
+            return;
+        };
+        if !config.trading_enabled {
+            info!(
+                "[dry-run] spot {} maker {} {} @ {} taker {} (bid={} ask={})",
+                config.spot_target,
+                plan.side.as_str(),
+                fmt_decimal(plan.quantity),
+                fmt_decimal(plan.price),
+                taker_side.as_str(),
+                fmt_decimal(quote.best_bid),
+                fmt_decimal(quote.best_ask)
+            );
+            self.spot_next = self.spot_next.opposite();
+            return;
+        }
+        let maker_order_id = self.next_client_id("spot-maker");
+        let maker = match self
+            .bff
+            .place_spot_maker(
+                &config,
+                &config.spot_target,
+                plan.side,
+                plan.price,
+                plan.quantity,
+                maker_order_id,
+            )
+            .await
+        {
+            Ok(maker) => maker,
+            Err(error) => {
+                self.stats.errors += 1;
+                warn!(
+                    "trade sim spot maker {} {} @ {} failed: {error}",
+                    plan.side.as_str(),
+                    fmt_decimal(plan.quantity),
+                    fmt_decimal(plan.price)
+                );
+                return;
+            }
+        };
+        let (maker_state, maker_sequence) = maker;
+        if normalized_state(&maker_state) != "open" && !is_filled_state(&maker_state) {
+            self.stats.errors += 1;
+            warn!(
+                "trade sim spot maker {} {} @ {} not open: {maker_state}",
+                plan.side.as_str(),
+                fmt_decimal(plan.quantity),
+                fmt_decimal(plan.price)
+            );
+            return;
+        }
+        let taker_order_id = self.next_client_id("spot");
+        let result = self
+            .bff
+            .place_spot_perp(
+                &config,
+                &config.spot_target,
+                taker_side,
+                plan.price,
+                plan.quantity,
+                None,
+                false,
+                taker_order_id,
+            )
+            .await;
+        let filled = match result {
+            Ok(state) => {
+                let normalized = normalized_state(&state);
+                if matches!(
+                    normalized.as_str(),
+                    "rejected" | "cancelled" | "canceled" | "expired" | "unknown"
+                ) {
+                    self.stats.errors += 1;
+                    warn!(
+                        "trade sim spot {} {} {} @ {} taker not filled: {state}",
+                        config.spot_target,
+                        taker_side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                    false
+                } else {
+                    if is_filled_state(&state) {
+                        self.stats.filled += 1;
+                    } else {
+                        self.stats.placed += 1;
+                    }
+                    info!(
+                        "trade sim spot {} {} {} @ {} maker={} (bid={} ask={}) -> {state}",
+                        config.spot_target,
+                        taker_side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price),
+                        plan.side.as_str(),
+                        fmt_decimal(quote.best_bid),
+                        fmt_decimal(quote.best_ask)
+                    );
+                    true
+                }
+            }
+            Err(error) => {
+                self.stats.errors += 1;
+                warn!(
+                    "trade sim spot {} {} {} @ {} failed: {error}",
+                    config.spot_target,
+                    taker_side.as_str(),
+                    fmt_decimal(plan.quantity),
+                    fmt_decimal(plan.price)
+                );
+                false
+            }
+        };
+        if filled {
+            self.spot_next = self.spot_next.opposite();
+            return;
+        }
+        if let Some(sequence) = maker_sequence
+            && let Err(error) = self
+                .bff
+                .cancel_spot_order(
+                    config.spot_maker_user,
+                    &config.spot_target,
+                    plan.side,
+                    plan.price,
+                    sequence,
+                )
+                .await
+        {
+            warn!(
+                "trade sim spot maker cleanup {} @ {} seq={sequence} failed: {error}",
+                plan.side.as_str(),
+                fmt_decimal(plan.price)
+            );
+        }
+    }
+
+    async fn trade_perp(&mut self) {
+        let config = self.config.clone();
+        let state = match self
+            .bff
+            .state(&config.perp_target, config.book_depth, config.user_id)
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                debug!("perp state failed: {error}");
+                self.stats.errors += 1;
+                return;
+            }
+        };
+        let Some(quote) = parse_state_quote(&state) else {
+            self.stats.skipped += 1;
+            return;
+        };
+        let position = match self
+            .bff
+            .perp_position(&config.perp_target, config.user_id)
+            .await
+        {
+            Ok(position) => position,
+            Err(error) => {
+                debug!("perp position failed: {error}");
+                self.stats.errors += 1;
+                return;
+            }
+        };
+        let Some(plan) = plan_position_trade(
+            &quote,
+            position,
+            self.perp_next,
+            config.perp_size,
+            true,
+            config.take_full_level,
+        ) else {
+            self.stats.skipped += 1;
+            debug!(
+                "perp {}: no executable BBO bid={} ask={} position={position}",
+                config.perp_target, quote.best_bid, quote.best_ask
+            );
+            return;
+        };
+        if !config.trading_enabled {
+            info!(
+                "[dry-run] perp {} {} {} @ {} reduce_only={} (position={}, bid={} ask={})",
+                config.perp_target,
+                plan.side.as_str(),
+                fmt_decimal(plan.quantity),
+                fmt_decimal(plan.price),
+                plan.reduce_only,
+                position,
+                fmt_decimal(quote.best_bid),
+                fmt_decimal(quote.best_ask)
+            );
+            if !plan.reduce_only {
+                self.perp_next = self.perp_next.opposite();
+            }
+            return;
+        }
+        let client_order_id = self.next_client_id("perp");
+        let result = self
+            .bff
+            .place_spot_perp(
+                &config,
+                &config.perp_target,
+                plan.side,
+                plan.price,
+                plan.quantity,
+                Some(config.perp_leverage),
+                plan.reduce_only,
+                client_order_id,
+            )
+            .await;
+        if self.record_outcome("perp", &config.perp_target, &quote, &plan, result)
+            && !plan.reduce_only
+        {
+            self.perp_next = self.perp_next.opposite();
+        }
+    }
+
+    async fn trade_options(&mut self) {
+        self.refresh_options_contracts().await;
+        if self.config.trading_enabled && self.last_fund_check.elapsed() >= Duration::from_secs(30)
+        {
+            self.last_fund_check = Instant::now();
+            if let Err(error) = self.ensure_options_collateral().await {
+                warn!("options collateral check failed: {error:#}");
+            }
+        }
+        if self.options_contracts.is_empty() {
+            self.stats.skipped += 1;
+            return;
+        }
+        let len = self.options_contracts.len();
+        let attempts = self.config.max_option_attempts.min(len);
+        for _ in 0..attempts {
+            let index = self.options_cursor % len;
+            let symbol = self.options_contracts[index].clone();
+            match self.try_trade_option(&symbol).await {
+                OptionOutcome::Placed { close } => {
+                    self.options_cursor = if close { (index + 1) % len } else { index };
+                    return;
+                }
+                OptionOutcome::Skip => {
+                    self.options_cursor = (index + 1) % len;
+                }
+            }
+        }
+        self.stats.skipped += 1;
+        debug!(
+            "options: no executable contract among {} attempts",
+            attempts
+        );
+    }
+
+    async fn try_trade_option(&mut self, symbol: &str) -> OptionOutcome {
+        let config = self.config.clone();
+        let state = match self
+            .bff
+            .state(symbol, config.book_depth, config.user_id)
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                debug!("options state {symbol} failed: {error}");
+                return OptionOutcome::Skip;
+            }
+        };
+        let Some(quote) = parse_state_quote(&state) else {
+            return OptionOutcome::Skip;
+        };
+        self.options_quote_asset = quote.quote_asset.clone();
+        let position = match self
+            .bff
+            .options_position(config.user_id, symbol, quote.symbol_id)
+            .await
+        {
+            Ok(position) => position,
+            Err(error) => {
+                debug!("options position {symbol} failed: {error}");
+                return OptionOutcome::Skip;
+            }
+        };
+        let Some(plan) = plan_position_trade(
+            &quote,
+            position,
+            Side::Buy,
+            config.options_size,
+            false,
+            config.take_full_level,
+        ) else {
+            debug!(
+                "options {symbol}: no executable BBO bid={} ask={} position={position}",
+                quote.best_bid, quote.best_ask
+            );
+            return OptionOutcome::Skip;
+        };
+        if !config.trading_enabled {
+            info!(
+                "[dry-run] options {symbol} {} {} @ {} reduce_only={} (position={}, bid={} ask={})",
+                plan.side.as_str(),
+                fmt_decimal(plan.quantity),
+                fmt_decimal(plan.price),
+                plan.reduce_only,
+                position,
+                fmt_decimal(quote.best_bid),
+                fmt_decimal(quote.best_ask)
+            );
+            return OptionOutcome::Placed {
+                close: plan.side == Side::Sell,
+            };
+        }
+        let client_order_id = self.next_client_id("opt");
+        let result = self
+            .bff
+            .place_option(&config, symbol, &plan, client_order_id)
+            .await;
+        if self.record_outcome("options", symbol, &quote, &plan, result) {
+            OptionOutcome::Placed {
+                close: plan.side == Side::Sell,
+            }
+        } else {
+            OptionOutcome::Skip
+        }
+    }
+
+    fn record_outcome(
+        &mut self,
+        asset: &str,
+        symbol: &str,
+        quote: &BookQuote,
+        plan: &TradePlan,
+        result: Result<String>,
+    ) -> bool {
+        match result {
+            Ok(state) => {
+                let normalized = normalized_state(&state);
+                if matches!(
+                    normalized.as_str(),
+                    "rejected" | "cancelled" | "canceled" | "expired" | "unknown"
+                ) {
+                    self.stats.errors += 1;
+                    warn!(
+                        "trade sim {asset} {symbol} {} {} @ {} not filled: {state}",
+                        plan.side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                    return false;
+                }
+                if is_filled_state(&state) {
+                    self.stats.filled += 1;
+                } else {
+                    self.stats.placed += 1;
+                }
+                info!(
+                    "trade sim {asset} {symbol} {} {} @ {} reduce_only={} (bid={} ask={}) -> {state}",
+                    plan.side.as_str(),
+                    fmt_decimal(plan.quantity),
+                    fmt_decimal(plan.price),
+                    plan.reduce_only,
+                    fmt_decimal(quote.best_bid),
+                    fmt_decimal(quote.best_ask)
+                );
+                true
+            }
+            Err(error) => {
+                self.stats.errors += 1;
+                warn!(
+                    "trade sim {asset} {symbol} {} {} @ {} failed: {error}",
+                    plan.side.as_str(),
+                    fmt_decimal(plan.quantity),
+                    fmt_decimal(plan.price)
+                );
+                false
+            }
+        }
+    }
+
+    fn next_client_id(&mut self, kind: &str) -> String {
+        self.seq += 1;
+        format!("trade-sim-{kind}-{}-{}", now_ms(), self.seq)
+    }
+
+    async fn run(mut self) -> Result<()> {
+        self.startup().await?;
+        let mut tick = tokio::time::interval(Duration::from_millis(self.config.interval_ms));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    info!(
+                        "trade simulator stopping: placed={} filled={} skipped={} errors={}",
+                        self.stats.placed, self.stats.filled, self.stats.skipped, self.stats.errors
+                    );
+                    return Ok(());
+                }
+                _ = tick.tick() => {
+                    self.step().await;
+                    if self.config.max_cycles > 0 && self.cycle >= self.config.max_cycles {
+                        info!(
+                            "trade simulator finished {} cycles: placed={} filled={} skipped={} errors={}",
+                            self.cycle,
+                            self.stats.placed,
+                            self.stats.filled,
+                            self.stats.skipped,
+                            self.stats.errors
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+enum OptionOutcome {
+    Placed { close: bool },
+    Skip,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+pub async fn run() -> Result<()> {
+    let config = SimConfig::from_env()?;
+    let bff = Bff::new(&config.rest_url)?;
+    Simulator::new(config, bff).run().await
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal_macros::dec;
+
+    use super::*;
+
+    fn quote() -> BookQuote {
+        BookQuote {
+            best_bid: dec!(100),
+            best_ask: dec!(101),
+            bid_volume: dec!(5),
+            ask_volume: dec!(5),
+            price_tick: dec!(0.01),
+            qty_step: dec!(0.1),
+            symbol_id: 7,
+            quote_asset: "USD".into(),
+        }
+    }
+
+    #[test]
+    fn spot_maker_posts_one_tick_inside_the_spread() {
+        let buy = plan_spot_maker(Side::Buy, &quote(), dec!(2)).unwrap();
+        assert_eq!(buy.side, Side::Sell);
+        assert_eq!(buy.price, dec!(100.99));
+        assert_eq!(buy.quantity, dec!(2));
+
+        let sell = plan_spot_maker(Side::Sell, &quote(), dec!(2)).unwrap();
+        assert_eq!(sell.side, Side::Buy);
+        assert_eq!(sell.price, dec!(100.01));
+        assert_eq!(sell.quantity, dec!(2));
+    }
+
+    #[test]
+    fn spot_maker_skips_a_one_tick_spread() {
+        let mut quote = quote();
+        quote.best_ask = dec!(100.01);
+        assert!(plan_spot_maker(Side::Buy, &quote, dec!(1)).is_none());
+        assert!(plan_spot_maker(Side::Sell, &quote, dec!(1)).is_none());
+    }
+
+    #[test]
+    fn full_level_mode_consumes_the_whole_bbo_level() {
+        let plan =
+            plan_position_trade(&quote(), Decimal::ZERO, Side::Buy, dec!(2), true, true).unwrap();
+        assert_eq!(plan.quantity, dec!(5));
+    }
+
+    #[test]
+    fn plans_cap_quantity_to_bbo_volume_and_step() {
+        let quote = BookQuote {
+            ask_volume: dec!(1.25),
+            qty_step: dec!(0.5),
+            ..quote()
+        };
+        let plan =
+            plan_position_trade(&quote, Decimal::ZERO, Side::Buy, dec!(3), true, false).unwrap();
+        assert_eq!(plan.quantity, dec!(1.0));
+    }
+
+    #[test]
+    fn plans_skip_when_the_required_book_side_is_empty() {
+        let mut quote = quote();
+        quote.best_bid = dec!(0);
+        assert!(plan_spot_maker(Side::Sell, &quote, dec!(1)).is_none());
+        assert!(
+            plan_position_trade(&quote, Decimal::ZERO, Side::Buy, dec!(1), true, false).is_none()
+        );
+    }
+
+    #[test]
+    fn position_trades_close_inventory_with_reduce_only() {
+        let long = plan_position_trade(&quote(), dec!(2), Side::Buy, dec!(1), true, true).unwrap();
+        assert_eq!(long.side, Side::Sell);
+        assert_eq!(long.price, dec!(100));
+        assert_eq!(long.quantity, dec!(1));
+        assert!(long.reduce_only);
+
+        let short =
+            plan_position_trade(&quote(), dec!(-2), Side::Sell, dec!(1), true, true).unwrap();
+        assert_eq!(short.side, Side::Buy);
+        assert_eq!(short.price, dec!(101));
+        assert!(short.reduce_only);
+    }
+
+    #[test]
+    fn flat_position_opens_alternating_for_perp_but_buys_only_for_options() {
+        let perp_buy =
+            plan_position_trade(&quote(), Decimal::ZERO, Side::Buy, dec!(1), true, false).unwrap();
+        assert_eq!(perp_buy.side, Side::Buy);
+        assert_eq!(perp_buy.quantity, dec!(1));
+        assert!(!perp_buy.reduce_only);
+        let perp_sell =
+            plan_position_trade(&quote(), Decimal::ZERO, Side::Sell, dec!(1), true, false).unwrap();
+        assert_eq!(perp_sell.side, Side::Sell);
+
+        let options_sell =
+            plan_position_trade(&quote(), Decimal::ZERO, Side::Sell, dec!(1), false, false)
+                .unwrap();
+        assert_eq!(options_sell.side, Side::Buy);
+    }
+
+    #[test]
+    fn option_state_extraction_handles_nested_order_views() {
+        let top = json!({"order": {"state": "Filled"}});
+        assert_eq!(extract_option_state(&top), Some("Filled"));
+        let nested = json!({"state": "Rejected"});
+        assert_eq!(extract_option_state(&nested), Some("Rejected"));
+        assert!(is_terminal_state("Filled"));
+        assert!(!is_terminal_state("partially_filled"));
+    }
+
+    #[test]
+    fn asset_parsing_dedups_and_rejects_unknown() {
+        assert_eq!(
+            parse_assets("spot, perp, options, spot").unwrap(),
+            vec![Asset::Spot, Asset::Perp, Asset::Options]
+        );
+        assert!(parse_assets("bonds").is_err());
+        assert!(parse_assets(" ").is_err());
+    }
+}

@@ -26,12 +26,12 @@ All three can run at the same time; they use separate logs and processes.
 - Spot/perpetual reconnecting Binance-style `/md/ws` market data with depth-sequence validation, quote ticks, trade ticks, and the perpetual `@markPrice@1s` stream.
 - Perpetual fair value follows the venue mark (15-second staleness bound); both sides are margined from quote collateral, so asks do not require base inventory.
 - Spot and perpetual multi-level post-only ladder (5 levels per side by default), with size growth, uneven level spacing, and a bounded random walk over sizes and gaps.
-- Options engine discovers every QQQ contract for the configured expiries, quotes one post-only bid/ask per trading contract while the global stress-margin/premium budget allows, and prioritises near-the-money strikes.
+- Options engine discovers every active QQQ chain from `/eapi/v1/exchangeInfo`, rotates automatically when an expiry settles, quotes one post-only bid/ask per trading contract while the global stress-margin/premium budget allows, and prioritises near-the-money strikes.
 - Amend-in-place requoting, cancel-on-stop, and no automatic inventory flattening.
 - Durable intent polling with `submit=done`, plus event-driven accepted/amended/canceled/filled handling with event-ID deduplication.
 - Startup sweeps cancel stale orders for the configured target; a recurring orphan sweep removes untracked venue orders after transport outages.
 - Options crossing protection: live-book BBO buffer plus cancel/replace on `amend_would_cross`.
-- Options chains can be promoted from `Listed` to `Trading` through the options ledger admin; the engine polls status every second.
+- Options chains are discovered from the venue on every cycle and rotate automatically as expiries settle; the engine follows contract status without a restart.
 - `MM_TRADING_ENABLED` / `OPTIONS_TRADING_ENABLED` default to `false`, so a first run only logs quote decisions.
 
 ## Prerequisites
@@ -119,11 +119,10 @@ cargo run --bin liquidity-rs
 
 ## QQQ options market maker
 
-The options engine discovers every QQQ contract for the configured expiries, uses the venue chain marks as fair value, and quotes one post-only bid and ask per trading contract. The current lab has **146 contracts** across four expiries: 12-14, 12-15, 12-16 and 12-25 2026 (42 + 42 + 42 + 20).
+The options engine discovers every QQQ chain from `/eapi/v1/exchangeInfo` on each cycle, uses the venue chain marks as fair value, and quotes one post-only bid and ask per `TRADING` contract. Nothing about the expiry set is static: the engine follows the venue's rolling chain list.
 
 ```shell
 OPTIONS_TRADING_ENABLED=true \
-OPTIONS_EXPIRIES=1797282000000,1797368400000,1797454800000,1798156800000 \
 OPTIONS_ORDER_SIZE=1 \
 OPTIONS_MAX_POSITION=2 \
 OPTIONS_EDGE_BPS=30 \
@@ -134,21 +133,17 @@ cargo run --bin options_mm
 
 Observe only with `OPTIONS_TRADING_ENABLED=false`. The engine uses `RUST_LOG`, not `LIQUIDITY_LOG_LEVEL`.
 
-To stop market making on one chain, remove its timestamp from `OPTIONS_EXPIRIES` and restart. The startup sweep cancels every open options order for the user regardless of expiry, so the omitted chain stops quoting and goes flat (for example, dropping `1798156800000` disables the 12-25 chain).
+### Expiry rotation
 
-### Chain status and activation
+Every cycle the engine reads `/eapi/v1/exchangeInfo` and:
 
-The options engine quotes only contracts whose venue status is `TRADING`. It polls `/eapi/v1/exchangeInfo` every second, so a chain promoted by the venue is picked up without a restart. `Listed`/`PENDING` contracts are skipped.
+- Tracks every chain that expires after the cutoff (`OPTIONS_EXPIRY_CUTOFF_SECS`, 5 minutes by default) and inside the horizon (`OPTIONS_EXPIRY_HORIZON_DAYS`, 120 by default).
+- Cancels quotes and drops the chain once its expiry enters the cutoff window or disappears from the venue's chain list.
+- Adds a newly listed chain automatically; `Listed`/`PENDING` contracts are tracked but not quoted until the venue flips them to `TRADING`.
+- Keeps the previous ladder for one cycle if a chain read fails, so a transient pricer error cannot wipe the book.
+- Rotates its overview symbol when the front contract settles, so collateral and position reads keep working across the roll.
 
-In the current lab all 146 contracts were promoted to `TRADING` through the options ledger admin. The admin subcommand is a local addition to the `matchengine-raft` repo:
-
-```shell
-# in matchengine-raft
-kubectl -n match-quickstart port-forward svc/quick-options-ledger 7400:7400
-./options_ledger/target/debug/options-cli \
-  --options-addr 127.0.0.1:7400 \
-  set-status --contracts <comma-separated-contract-ids> --status trading
-```
+`OPTIONS_EXPIRIES` is an optional allowlist for pinning an explicit set (for example, quoting only the monthly chain); leave it unset to rotate automatically. `OPTIONS_MAX_EXPIRIES` caps automatic discovery to the nearest N chains. The startup sweep still cancels every open options order for the user, so omitted chains go flat.
 
 ### Collateral and coverage
 
@@ -161,9 +156,9 @@ curl -sS -X POST http://127.0.0.1:8080/demo/api/wallet/transfer \
   -d '{"user_id":1,"target":"QQQ-261225-640-C","from":"spot","to":"options","amount":"900000","client_transfer_id":"options-fund-1"}'
 ```
 
-Short options use stress initial margin, roughly `$7k–$13k` per contract depending on strike/expiry. Two-sided one-contract coverage of all 146 contracts needs roughly `$1.8–$1.9M`; the engine quotes as many contracts as the budget allows, prioritising near-the-money strikes, and expands automatically when more collateral is deposited. It never exceeds the configured buffer.
+Short options use stress initial margin, roughly `$7k–$13k` per contract depending on strike/expiry. Two-sided one-contract coverage of every active contract needs roughly `$1.8–$1.9M`; the engine quotes as many contracts as the budget allows, prioritising near-the-money strikes, and expands automatically when more collateral is deposited. It never exceeds the configured buffer.
 
-At the time of writing the options account is ~`$1.09M` with ~`$1.07M` held, which covers the 12-25 chain fully and a broad ATM-weighted subset of the other chains.
+Coverage is budget-limited: the engine keeps a broad ATM-weighted subset rather than forcing every contract when collateral is short, and the set expands as the account grows.
 
 ### Quoting and recovery
 
@@ -173,6 +168,20 @@ At the time of writing the options account is ~`$1.09M` with ~`$1.07M` held, whi
 - Rejected orders already in the ledger are immutable history. The buffer stops new `amend_would_cross` rows; it cannot delete old ones.
 - Open orders are reconciled from the global options order feed every five cycles. Startup cancels all user options orders for a clean book.
 - Delta hedging, portfolio/SPAN margin, and funding/PnL attribution are not implemented; the venue handles premium, settlement and margin.
+
+## Trade simulator
+
+`src/bin/trade_sim.rs` is a BFF-only volume simulator for every asset type. Each cycle it reads the live book from `/demo/api/state?target=…` and generates a round-trip print. For **spot** it posts a post-only quote one tick inside the live spread from the maker user (`SIM_SPOT_MAKER_USER`, default `3`) and immediately takes it from the taker user at the same price, so it never partially fills or races the fast-amending market maker. For **perpetual** and **options** it sends a marketable IOC limit order at the opposite best quote — buy at the best ask, sell at the best bid — sized to the lesser of its configured size and the best-level volume (or the whole best level with `SIM_TAKE_FULL_LEVEL`). Options rotate round-robin across every `TRADING` QQQ contract discovered from `/eapi/v1/exchangeInfo`.
+
+```shell
+SIM_TRADING_ENABLED=true \
+SIM_INTERVAL_MS=1000 \
+SIM_OPTIONS_FUND_USD=100000 \
+RUST_LOG=info \
+cargo run --bin trade_sim
+```
+
+It uses BFF HTTP endpoints only: `/demo/api/state` for books, `/demo/api/orders` for spot/perp, `/options/v1/orders` for options, and `/demo/api/wallet/transfer` for optional options collateral top-up. The taker defaults to user `2`; when that user's options collateral is low it deposits from the same user's spot quote balance. Empty books are reported as skipped cycles and retried on the next tick. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
 
 ## Configuration
 
@@ -220,7 +229,10 @@ set +a
 |---|---|---|
 | `OPTIONS_REST_URL` | `http://127.0.0.1:8080` | Options/BFF REST root |
 | `OPTIONS_UNDERLYING` | `QQQ` | Option underlying |
-| `OPTIONS_EXPIRIES` | four 2026 timestamps | Comma-separated expiry timestamps |
+| `OPTIONS_EXPIRIES` | unset (auto) | Optional comma-separated allowlist; unset discovers every active chain |
+| `OPTIONS_MAX_EXPIRIES` | `0` | Nearest-N cap for automatic discovery (`0` = all) |
+| `OPTIONS_EXPIRY_HORIZON_DAYS` | `120` | Ignore chains expiring beyond this horizon |
+| `OPTIONS_EXPIRY_CUTOFF_SECS` | `300` | Stop quoting this long before expiry |
 | `OPTIONS_USER_ID` | `1` | Options ledger user |
 | `OPTIONS_TRADING_ENABLED` | `false` | Submit options orders |
 | `OPTIONS_ORDER_SIZE` | `1` | Contracts per side |
@@ -239,6 +251,35 @@ set +a
 | `OPTIONS_RECONCILE_EVERY` | `5` | Cycles between open-order reconciliations |
 | `OPTIONS_DEPOSIT_USD` | unset | Optional spot→options deposit at startup |
 | `RUST_LOG` | `info` | Options engine log level |
+
+### Trade simulator
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SIM_REST_URL` | `http://127.0.0.1:8080` | BFF REST root |
+| `SIM_USER_ID` | `2` | Taker user |
+| `SIM_ASSETS` | `spot,perp,options` | Enabled asset types |
+| `SIM_INTERVAL_MS` | `1000` | Cycle interval |
+| `SIM_TRADING_ENABLED` | `true` | Submit orders (`false` = dry run) |
+| `SIM_ORDER_WAIT_MS` | `2000` | Order-status poll timeout |
+| `SIM_BOOK_DEPTH` | `5` | Depth used to read the live BBO |
+| `SIM_SPOT_TARGET` | `gbpusd` | Spot target |
+| `SIM_SPOT_SIZE` | `1` | Spot base size per trade |
+| `SIM_SPOT_MAKER_USER` | `3` | Maker user for the spot inside-spread round trip |
+| `SIM_TAKE_FULL_LEVEL` | `true` | Consume the full best-level volume for perp/options so the maker order closes instead of partial-filling |
+| `SIM_PERP_TARGET` | `btcusdt-perp` | Perpetual target |
+| `SIM_PERP_SIZE` | `0.001` | Perpetual base size per trade |
+| `SIM_PERP_LEVERAGE` | `5` | Perpetual leverage |
+| `SIM_OPTIONS_UNDERLYING` | `QQQ` | Options underlying |
+| `SIM_OPTIONS_CONTRACTS` | unset (all trading) | Optional comma-separated option contract list |
+| `SIM_OPTIONS_SIZE` | `1` | Option contracts per trade |
+| `SIM_OPTIONS_LEVERAGE` | `5` | Options leverage |
+| `SIM_OPTIONS_FUND_USD` | `100000` | Max spot→options top-up per funding check from the taker's spot quote balance (`0` disables) |
+| `SIM_OPTIONS_MIN_COLLATERAL` | `10000` | Top up when options available collateral is below this |
+| `SIM_FUND_WAIT_MS` | `15000` | Funding settlement wait |
+| `SIM_MAX_OPTION_ATTEMPTS` | `16` | Contracts checked per cycle for a tradable BBO |
+| `SIM_MAX_CYCLES` | `0` | Stop after N cycles (`0` = continuous) |
+| `RUST_LOG` | `info` | Simulator log level |
 
 ## Order lifecycle and recovery
 
@@ -324,7 +365,7 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 - `symbol.locked` in the demo state is not an order gate: the venue still accepts and rests orders while it reports `true`.
 - The perpetual ledger rejects prices outside ±500 bps of the mark (`perp_price_band`).
 - Options `Listed`/`PENDING` contracts cannot be quoted until the venue status is `TRADING`.
-- Options stress margin is conservative and does not net positions; full two-sided coverage of all 146 contracts needs ~`$1.8–1.9M`.
+- Options stress margin is conservative and does not net positions; full two-sided coverage of every active contract needs ~`$1.8–1.9M`.
 - Rejected options orders are immutable ledger history. The live-book crossing buffer prevents new `amend_would_cross`/`post_only_would_cross` rows but cannot delete old ones.
 - Options delta hedging, portfolio/SPAN margin and funding/PnL attribution are not implemented.
 - HTTP 4xx responses are explicit rejections. Timeouts and 5xx remain unresolved for recovery instead of being reported as rejected.
@@ -340,7 +381,7 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 | Spot/perp duplicate orders after an outage | Restart the bot; `MM_CANCEL_STALE_ON_START=true` cancels the stale ladder |
 | Options order shows `Rejected` | Inspect `/demo/api/events?target=<symbol>`; `amend_would_cross`/`post_only_would_cross` rows are historical, new ones are clamped to the live book |
 | Options place fails `insufficient_collateral` | The margin budget is exhausted; deposit more USD or reduce open orders |
-| Options chain missing | Check the expiry timestamp and venue contract status; promote via `options-cli set-status` |
+| Options chain missing | Check the venue status; the engine adds the chain automatically once its contracts are `TRADING` and inside the horizon |
 | `no ledger intent` / `no perp order` | Venue ledger reset/sequence drift; the adapter self-heals, verify the orphan sweep log |
 | `perp_price_band` rejection | Quote is outside ±500 bps of mark; widen/adjust `MM_HALF_SPREAD`/depth |
 | Port-forward keeps dropping | Run the restart loop above; all bots recover automatically |
