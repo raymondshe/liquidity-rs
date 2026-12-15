@@ -29,7 +29,7 @@ All three can run at the same time; they use separate logs and processes.
 - Options engine discovers every active QQQ chain from `/eapi/v1/exchangeInfo`, rotates automatically when an expiry settles, quotes one post-only bid/ask per trading contract while the global stress-margin/premium budget allows, and prioritises near-the-money strikes.
 - Amend-in-place requoting, cancel-on-stop, and no automatic inventory flattening.
 - Durable intent polling with `submit=done`, plus event-driven accepted/amended/canceled/filled handling with event-ID deduplication.
-- Startup sweeps cancel stale orders for the configured target; a recurring orphan sweep removes untracked venue orders after transport outages.
+- Startup sweeps cancel stale orders for the configured target; a recurring orphan sweep removes untracked venue orders after transport outages. A `target_closed`/venue-halt rejection cancels resting quotes, backs off exponentially and automatically resumes quoting when the venue accepts orders again; terminal/vanished-order amend rejections drop the stale slot and resubmit.
 - Options crossing protection: live-book BBO buffer plus cancel/replace on `amend_would_cross`.
 - Options chains are discovered from the venue on every cycle and rotate automatically as expiries settle; the engine follows contract status without a restart.
 - `MM_TRADING_ENABLED` / `OPTIONS_TRADING_ENABLED` default to `false`, so a first run only logs quote decisions.
@@ -171,7 +171,7 @@ Coverage is budget-limited: the engine keeps a broad ATM-weighted subset rather 
 
 ## Trade simulator
 
-`src/bin/trade_sim.rs` is a BFF-only volume simulator for every asset type. Each cycle it reads the live book from `/demo/api/state?target=…` and generates a round-trip print. For **spot** it posts a post-only quote one tick inside the live spread from the maker user (`SIM_SPOT_MAKER_USER`, default `3`) and immediately takes it from the taker user at the same price, so it never partially fills or races the fast-amending market maker. For **perpetual** and **options** it sends a marketable IOC limit order at the opposite best quote — buy at the best ask, sell at the best bid — sized to the lesser of its configured size and the best-level volume (or the whole best level with `SIM_TAKE_FULL_LEVEL`). Options rotate round-robin across every `TRADING` QQQ contract discovered from `/eapi/v1/exchangeInfo`.
+`src/bin/trade_sim.rs` is a BFF-only volume simulator for every asset type. Each cycle it reads the live book from `/demo/api/state?target=…` and generates a round-trip print on user `2`. For **spot** it posts a post-only quote one tick inside the live spread and immediately takes it from the same user at the same price, so it never partially fills or races the fast-amending market maker. For **perpetual** and **options** it sends a marketable IOC limit order at the opposite best quote — buy at the best ask, sell at the best bid — sized to the lesser of its configured size and the best-level volume (or the whole best level with `SIM_TAKE_FULL_LEVEL`). Options rotate round-robin across every `TRADING` QQQ contract discovered from `/eapi/v1/exchangeInfo`.
 
 ```shell
 SIM_TRADING_ENABLED=true \
@@ -181,7 +181,7 @@ RUST_LOG=info \
 cargo run --bin trade_sim
 ```
 
-It uses BFF HTTP endpoints only: `/demo/api/state` for books, `/demo/api/orders` for spot/perp, `/options/v1/orders` for options, and `/demo/api/wallet/transfer` for optional options collateral top-up. The taker defaults to user `2`; when that user's options collateral is low it deposits from the same user's spot quote balance. Empty books are reported as skipped cycles and retried on the next tick. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
+It uses BFF HTTP endpoints only: `/demo/api/state` for books, `/demo/api/orders` for spot/perp, `/options/v1/orders` for options, and `/demo/api/wallet/transfer` for optional options collateral top-up. The taker defaults to user `2`; when that user's options collateral is low it deposits from the same user's spot quote balance. Empty books are reported as skipped cycles and retried on the next tick. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; startup and a periodic sweep cancel any stale resting orders owned by the simulator user so interrupted spot cycles cannot stack quotes. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
 
 ## Configuration
 
@@ -222,6 +222,8 @@ set +a
 | `MM_FALLBACK_FAIR_PRICE` | last trade | Empty-book fair value override |
 | `MM_REQUOTE_INTERVAL_MS` | `500` | Periodic review cadence |
 | `MM_CANCEL_STALE_ON_START` | `true` | Cancel the target's stale orders before quoting |
+| `MM_RECOVERY_INITIAL_MS` | `1000` | Initial venue recovery backoff |
+| `MM_RECOVERY_MAX_MS` | `30000` | Maximum venue recovery backoff |
 
 ### Options
 
@@ -257,7 +259,7 @@ set +a
 | Variable | Default | Purpose |
 |---|---|---|
 | `SIM_REST_URL` | `http://127.0.0.1:8080` | BFF REST root |
-| `SIM_USER_ID` | `2` | Taker user |
+| `SIM_USER_ID` | `2` | Simulator user (all maker and taker orders) |
 | `SIM_ASSETS` | `spot,perp,options` | Enabled asset types |
 | `SIM_INTERVAL_MS` | `1000` | Cycle interval |
 | `SIM_TRADING_ENABLED` | `true` | Submit orders (`false` = dry run) |
@@ -265,7 +267,6 @@ set +a
 | `SIM_BOOK_DEPTH` | `5` | Depth used to read the live BBO |
 | `SIM_SPOT_TARGET` | `gbpusd` | Spot target |
 | `SIM_SPOT_SIZE` | `1` | Spot base size per trade |
-| `SIM_SPOT_MAKER_USER` | `3` | Maker user for the spot inside-spread round trip |
 | `SIM_TAKE_FULL_LEVEL` | `true` | Consume the full best-level volume for perp/options so the maker order closes instead of partial-filling |
 | `SIM_PERP_TARGET` | `btcusdt-perp` | Perpetual target |
 | `SIM_PERP_SIZE` | `0.001` | Perpetual base size per trade |
@@ -279,6 +280,9 @@ set +a
 | `SIM_FUND_WAIT_MS` | `15000` | Funding settlement wait |
 | `SIM_MAX_OPTION_ATTEMPTS` | `16` | Contracts checked per cycle for a tradable BBO |
 | `SIM_MAX_CYCLES` | `0` | Stop after N cycles (`0` = continuous) |
+| `SIM_RECOVERY_INITIAL_MS` | `1000` | Initial per-asset recovery backoff |
+| `SIM_RECOVERY_MAX_MS` | `30000` | Maximum per-asset recovery backoff |
+| `SIM_ORDER_SWEEP_MS` | `30000` | Periodic stale-own-order cleanup interval |
 | `RUST_LOG` | `info` | Simulator log level |
 
 ## Order lifecycle and recovery

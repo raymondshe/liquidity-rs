@@ -8,7 +8,9 @@ use nautilus_core::DurationNanos;
 use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, TimeInForce},
-    events::{OrderCanceled, OrderExpired, OrderFilled, OrderRejected},
+    events::{
+        OrderAccepted, OrderCanceled, OrderExpired, OrderFilled, OrderModifyRejected, OrderRejected,
+    },
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
@@ -24,6 +26,7 @@ use crate::{
     quoting::{
         AccountSnapshot, DepthScales, QuoteConfig, QuoteDecision, QuoteTarget, compute_quotes,
     },
+    recovery::{RecoveryBackoff, RecoveryGate},
     reference::ReferencePrice,
 };
 
@@ -43,6 +46,10 @@ pub struct SpotMarketMakerConfig {
     /// Mark-price reference for perpetual markets. When present it replaces
     /// the local book mid as fair value.
     pub reference_price: Option<ReferencePrice>,
+    /// Initial delay before retrying after a venue halt/rejection.
+    pub recovery_initial_ms: u64,
+    /// Maximum exponential recovery delay.
+    pub recovery_max_ms: u64,
 }
 
 impl SpotMarketMakerConfig {
@@ -60,8 +67,52 @@ impl SpotMarketMakerConfig {
             depth_size_jitter: Decimal::new(15, 2),
             depth_refresh_ms: 4_000,
             reference_price: None,
+            recovery_initial_ms: 1_000,
+            recovery_max_ms: 30_000,
         }
     }
+}
+
+fn normalized_reason(reason: &str) -> String {
+    reason.trim().to_ascii_lowercase()
+}
+
+fn is_target_closed_reason(reason: &str) -> bool {
+    let reason = normalized_reason(reason);
+    reason.contains("target_closed")
+        || reason.contains("target closed")
+        || reason.contains("close-only")
+        || reason.contains("close_only")
+}
+
+fn is_retryable_venue_halt_reason(reason: &str) -> bool {
+    let reason = normalized_reason(reason);
+    is_target_closed_reason(&reason)
+        || reason.contains("new risk is halted")
+        || reason.contains("mark is older")
+        || reason.contains("mark is unhealthy")
+        || reason.contains("no fresh index")
+        || reason.contains("service unavailable")
+        || reason.contains("venue unavailable")
+        || reason.contains("connection refused")
+        || reason.contains("timed out")
+        || reason.contains("transport")
+        || reason.contains("unresolved")
+        || reason.contains("error sending request")
+}
+
+fn is_vanished_order_reason(reason: &str) -> bool {
+    let reason = normalized_reason(reason);
+    reason.contains("already terminal")
+        || reason.contains("order_terminal")
+        || reason.contains("no perp order")
+        || reason.contains("no spot order")
+        || reason.contains("no options order")
+        || reason.contains("no ledger intent")
+        || reason.contains("order_not_found")
+        || reason.contains("order not found")
+        || reason.contains("unknown order")
+        || reason.contains("unknown_sequence")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,7 +208,7 @@ pub struct SpotMarketMaker {
     instrument: Option<InstrumentAny>,
     last_mid: Option<Decimal>,
     last_decision: Option<QuoteDecision>,
-    halted: bool,
+    recovery: RecoveryBackoff,
     bid_orders: Vec<Option<ActiveOrder>>,
     ask_orders: Vec<Option<ActiveOrder>>,
     depth: DepthMotion,
@@ -167,13 +218,17 @@ impl SpotMarketMaker {
     pub fn new(config: SpotMarketMakerConfig) -> Self {
         let levels = config.quote.depth_levels.max(1);
         let depth = DepthMotion::new(levels, config.depth_size_jitter);
+        let recovery = RecoveryBackoff::new(
+            Duration::from_millis(config.recovery_initial_ms),
+            Duration::from_millis(config.recovery_max_ms),
+        );
         Self {
             core: StrategyCore::new(config.base.clone()),
             config,
             instrument: None,
             last_mid: None,
             last_decision: None,
-            halted: false,
+            recovery,
             bid_orders: vec![None; levels],
             ask_orders: vec![None; levels],
             depth,
@@ -212,9 +267,40 @@ impl SpotMarketMaker {
         }
     }
 
+    fn begin_recovery(&mut self, reason: &str, cancel_orders: bool) {
+        let (backoff, freshly_armed) = self.recovery.record_failure(Instant::now());
+        if !freshly_armed {
+            return;
+        }
+        if cancel_orders {
+            log::error!(
+                "venue halted ({reason}); cancelling resting orders and pausing quoting for {}ms",
+                backoff.as_millis()
+            );
+            if let Err(error) =
+                self.cancel_all_orders(self.config.instrument_id, None, None, true, None)
+            {
+                log::warn!("failed to cancel orders during recovery: {error}");
+            }
+        } else {
+            log::warn!(
+                "venue temporarily unavailable ({reason}); retrying in {}ms",
+                backoff.as_millis()
+            );
+        }
+    }
+
     fn requote(&mut self, mid: Option<Decimal>) -> anyhow::Result<()> {
-        if self.halted {
-            return Ok(());
+        match self.recovery.poll(Instant::now()) {
+            RecoveryGate::Ready { retried } => {
+                if retried {
+                    log::info!(
+                        "venue recovery retry (attempt {})",
+                        self.recovery.attempts()
+                    );
+                }
+            }
+            RecoveryGate::Wait { .. } => return Ok(()),
         }
         let reference = self
             .config
@@ -339,12 +425,16 @@ impl SpotMarketMaker {
                 let (price, quantity) = self.normalize(side, target, instrument)?;
                 // Compare against the authoritative cached order, not local
                 // bookkeeping: a rejected amend leaves the venue size/price
-                // unchanged and must be retried with fresh values.
-                if cached.0 != Some(price.as_decimal()) || cached.1 != quantity.as_decimal() {
+                // unchanged and must be retried with fresh values. Only send
+                // the fields that changed so a price-only amend preserves the
+                // venue's authoritative remaining volume after partial fills.
+                let price_changed = cached.0 != Some(price.as_decimal());
+                let quantity_changed = cached.1 != quantity.as_decimal();
+                if price_changed || quantity_changed {
                     self.modify_order(
                         current.client_order_id,
-                        Some(quantity),
-                        Some(price),
+                        quantity_changed.then_some(quantity),
+                        price_changed.then_some(price),
                         None,
                         None,
                         None,
@@ -352,8 +442,10 @@ impl SpotMarketMaker {
                 }
             }
             None => {
+                // Keep the slot until the canceled event arrives. If the
+                // cancel is rejected or unresolved, the next requote retries
+                // it instead of forgetting a potentially live venue order.
                 self.cancel_order(current.client_order_id, None, None)?;
-                self.set_active(side, level, None);
             }
         }
         Ok(())
@@ -419,17 +511,20 @@ fn ladder_summary(levels: &[QuoteTarget]) -> String {
 }
 
 nautilus_strategy!(SpotMarketMaker, {
+    fn on_order_accepted(&mut self, _event: OrderAccepted) {
+        let attempts = self.recovery.attempts();
+        self.recovery.record_success();
+        if attempts > 0 {
+            log::info!("venue recovered after {attempts} failed attempt(s)");
+        }
+    }
+
     fn on_order_rejected(&mut self, event: OrderRejected) {
-        log::warn!("order rejected {}: {}", event.client_order_id, event.reason);
+        let reason = event.reason.as_str();
+        log::warn!("order rejected {}: {reason}", event.client_order_id);
         self.remove_order(event.client_order_id);
-        if event.reason.as_str() == "target_closed" {
-            self.halted = true;
-            log::error!("venue target is close-only; halting market making");
-            if let Err(error) =
-                self.cancel_all_orders(self.config.instrument_id, None, None, true, None)
-            {
-                log::warn!("failed to cancel orders after target_closed: {error}");
-            }
+        if is_retryable_venue_halt_reason(reason) {
+            self.begin_recovery(reason, is_target_closed_reason(reason));
         }
     }
 
@@ -448,6 +543,22 @@ nautilus_strategy!(SpotMarketMaker, {
             .is_some_and(|order| order.is_closed());
         if closed {
             self.remove_order(event.client_order_id);
+        }
+    }
+
+    fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
+        let reason = event.reason.as_str();
+        if is_vanished_order_reason(reason) {
+            // The venue order is gone (for example filled before an amend was
+            // applied). Drop the stale slot so the next requote submits a
+            // replacement instead of retrying the terminal order forever.
+            log::warn!(
+                "dropping vanished order {}: {reason}",
+                event.client_order_id
+            );
+            self.remove_order(event.client_order_id);
+        } else if is_retryable_venue_halt_reason(reason) {
+            self.begin_recovery(reason, is_target_closed_reason(reason));
         }
     }
 });
@@ -491,7 +602,10 @@ impl DataActor for SpotMarketMaker {
         self.instrument = None;
         self.last_mid = None;
         self.last_decision = None;
-        self.halted = false;
+        self.recovery = RecoveryBackoff::new(
+            Duration::from_millis(self.config.recovery_initial_ms),
+            Duration::from_millis(self.config.recovery_max_ms),
+        );
         self.bid_orders.fill(None);
         self.ask_orders.fill(None);
         self.depth = DepthMotion::new(self.levels(), self.config.depth_size_jitter);
@@ -499,8 +613,13 @@ impl DataActor for SpotMarketMaker {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        let mid = (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO;
-        self.requote(Some(mid))
+        // Own quote updates are echoed back as venue quote ticks. Only update
+        // the reference here and let the requote timer drive ladder changes,
+        // otherwise the maker amends itself on every tick and floods the
+        // ledger with pending-amend rejections.
+        self.last_mid =
+            Some((quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO);
+        Ok(())
     }
 
     fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
@@ -543,5 +662,25 @@ mod tests {
         for (before, after) in first.bids.iter().zip(motion.scales.bids.iter()) {
             assert!((*after - *before).abs() <= dec!(0.03));
         }
+    }
+
+    #[test]
+    fn classifies_target_closed_and_vanished_reasons() {
+        assert!(is_target_closed_reason("target_closed"));
+        assert!(is_target_closed_reason("ledger_rejected: target_closed"));
+        assert!(is_target_closed_reason("venue is close-only"));
+        assert!(is_retryable_venue_halt_reason(
+            "perp mark is older than 5000 ms, new risk is halted"
+        ));
+        assert!(!is_retryable_venue_halt_reason("amend_pending"));
+        assert!(is_vanished_order_reason("order 42 is already terminal"));
+        assert!(is_vanished_order_reason("order_terminal"));
+        assert!(is_vanished_order_reason("no perp order for sequence 61532"));
+        assert!(is_vanished_order_reason(
+            "no ledger intent for engine sequence 5"
+        ));
+        assert!(!is_vanished_order_reason(
+            "order 42 has a pending cancel or amend"
+        ));
     }
 }

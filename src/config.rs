@@ -27,6 +27,10 @@ pub struct MarketMakerConfig {
     pub depth_refresh_ms: u64,
     /// Cancel any resting orders for this user before quoting starts.
     pub cancel_stale_on_start: bool,
+    /// Initial delay before retrying after a venue halt/rejection.
+    pub recovery_initial_ms: u64,
+    /// Maximum exponential recovery delay.
+    pub recovery_max_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +54,8 @@ impl Config {
         let level_size_growth = parse_env("MM_DEPTH_SIZE_GROWTH", "1.35")?;
         let depth_size_jitter = parse_env("MM_DEPTH_SIZE_JITTER", "0.15")?;
         let depth_refresh_ms = parse_env("MM_DEPTH_REFRESH_MS", "4000")?;
+        let recovery_initial_ms = parse_env("MM_RECOVERY_INITIAL_MS", "1000")?;
+        let recovery_max_ms = parse_env("MM_RECOVERY_MAX_MS", "30000")?;
         if order_size <= Decimal::ZERO
             || max_position < order_size
             || half_spread <= Decimal::ZERO
@@ -60,6 +66,8 @@ impl Config {
             || depth_size_jitter < Decimal::ZERO
             || depth_size_jitter >= Decimal::ONE
             || depth_refresh_ms == 0
+            || recovery_initial_ms == 0
+            || recovery_max_ms < recovery_initial_ms
         {
             bail!("invalid market-maker limits");
         }
@@ -85,6 +93,8 @@ impl Config {
                 depth_size_jitter,
                 depth_refresh_ms,
                 cancel_stale_on_start: parse_bool_env("MM_CANCEL_STALE_ON_START", true)?,
+                recovery_initial_ms,
+                recovery_max_ms,
             },
         })
     }

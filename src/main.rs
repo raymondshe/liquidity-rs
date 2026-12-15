@@ -32,7 +32,21 @@ async fn main() -> Result<()> {
         &config.venue.target,
         config.venue.user_id,
     )?;
-    let state = bootstrap.state(20).await?;
+    let mut retry = Duration::from_millis(config.market_maker.recovery_initial_ms);
+    let max_retry = Duration::from_millis(config.market_maker.recovery_max_ms);
+    let state = loop {
+        match bootstrap.state(20).await {
+            Ok(state) => break state,
+            Err(error) => {
+                eprintln!(
+                    "venue state unavailable: {error}; retrying in {}ms",
+                    retry.as_millis()
+                );
+                tokio::time::sleep(retry).await;
+                retry = retry.saturating_mul(2).min(max_retry);
+            }
+        }
+    };
     let perpetual = is_perpetual(&state.product);
     let reference_price = ReferencePrice::new(Duration::from_secs(15));
     let ts_init = get_atomic_clock_realtime().get_time_ns();
@@ -109,6 +123,8 @@ async fn main() -> Result<()> {
     strategy_config.requote_interval_ms = config.market_maker.requote_interval_ms;
     strategy_config.depth_size_jitter = config.market_maker.depth_size_jitter;
     strategy_config.depth_refresh_ms = config.market_maker.depth_refresh_ms;
+    strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
+    strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
     if perpetual {
         strategy_config.base.strategy_id = Some(StrategyId::from("PERP_MM-001"));
         strategy_config.reference_price = Some(reference_price.clone());
@@ -174,7 +190,18 @@ async fn cancel_stale_orders(client: &DemoHttpClient) {
                 return;
             }
         };
-        if state.orders.items.is_empty() {
+        let stale: Vec<_> = state
+            .orders
+            .items
+            .iter()
+            .filter(|desk_order| {
+                desk_order
+                    .order
+                    .owner_id
+                    .is_none_or(|owner| owner == client.user_id())
+            })
+            .collect();
+        if stale.is_empty() {
             if attempt > 0 {
                 eprintln!("stale orders cleared; starting quotes");
             }
@@ -182,10 +209,10 @@ async fn cancel_stale_orders(client: &DemoHttpClient) {
         }
         eprintln!(
             "cancelling {} stale resting orders before startup",
-            state.orders.items.len()
+            stale.len()
         );
         let mut intents = Vec::new();
-        for desk_order in &state.orders.items {
+        for desk_order in stale {
             let order = &desk_order.order;
             let client_request_id = format!(
                 "mm-startup-cancel-{}-{}",

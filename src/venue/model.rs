@@ -259,6 +259,8 @@ pub struct MatchEvent {
     pub kind: String,
     pub order_sequence: Option<u64>,
     pub counterparty_sequence: Option<u64>,
+    #[serde(default)]
+    pub previous_sequence: Option<u64>,
     pub side: Option<String>,
     pub price: Option<String>,
     pub volume: Option<String>,

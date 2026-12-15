@@ -7,7 +7,7 @@
 //! and close rather than accumulating unbounded inventory.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,11 +19,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
 
-use crate::options::model::ExchangeInfo;
+use crate::{
+    options::model::ExchangeInfo,
+    recovery::{RecoveryBackoff, RecoveryGate},
+};
 
 const DEFAULT_ASSET_LIST: &str = "spot,perp,options";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Asset {
     Spot,
     Perp,
@@ -60,7 +63,6 @@ struct SimConfig {
     book_depth: u16,
     spot_target: String,
     spot_size: Decimal,
-    spot_maker_user: u64,
     take_full_level: bool,
     perp_target: String,
     perp_size: Decimal,
@@ -74,6 +76,9 @@ struct SimConfig {
     funding_wait_ms: u64,
     max_option_attempts: usize,
     max_cycles: u64,
+    recovery_initial_ms: u64,
+    recovery_max_ms: u64,
+    order_sweep_ms: u64,
 }
 
 impl SimConfig {
@@ -89,7 +94,6 @@ impl SimConfig {
             book_depth: parse_env("SIM_BOOK_DEPTH", "5")?,
             spot_target: env_or("SIM_SPOT_TARGET", "gbpusd"),
             spot_size: parse_env("SIM_SPOT_SIZE", "1")?,
-            spot_maker_user: parse_env("SIM_SPOT_MAKER_USER", "3")?,
             take_full_level: parse_bool_env("SIM_TAKE_FULL_LEVEL", true)?,
             perp_target: env_or("SIM_PERP_TARGET", "btcusdt-perp"),
             perp_size: parse_env("SIM_PERP_SIZE", "0.001")?,
@@ -103,11 +107,17 @@ impl SimConfig {
             funding_wait_ms: parse_env("SIM_FUND_WAIT_MS", "15000")?,
             max_option_attempts: parse_env("SIM_MAX_OPTION_ATTEMPTS", "16")?,
             max_cycles: parse_env("SIM_MAX_CYCLES", "0")?,
+            recovery_initial_ms: parse_env("SIM_RECOVERY_INITIAL_MS", "1000")?,
+            recovery_max_ms: parse_env("SIM_RECOVERY_MAX_MS", "30000")?,
+            order_sweep_ms: parse_env("SIM_ORDER_SWEEP_MS", "30000")?,
         };
         if config.interval_ms == 0
             || config.book_depth == 0
             || config.order_wait_ms == 0
             || config.max_option_attempts == 0
+            || config.recovery_initial_ms == 0
+            || config.recovery_max_ms < config.recovery_initial_ms
+            || config.order_sweep_ms == 0
             || config.spot_size <= Decimal::ZERO
             || config.perp_size <= Decimal::ZERO
             || config.options_size <= Decimal::ZERO
@@ -226,6 +236,67 @@ struct StateView {
     symbol: Option<SymbolState>,
     #[serde(default)]
     book: Option<BookSnap>,
+    #[serde(default)]
+    orders: Option<OrdersSnap>,
+}
+
+#[derive(Deserialize, Default)]
+struct OrdersSnap {
+    #[serde(default)]
+    items: Vec<OrderItemSnap>,
+}
+
+#[derive(Deserialize, Default)]
+struct OrderItemSnap {
+    #[serde(default)]
+    order: OpenOrderSnap,
+}
+
+#[derive(Deserialize, Default)]
+struct OpenOrderSnap {
+    #[serde(default)]
+    side: String,
+    #[serde(default)]
+    price: String,
+    #[serde(default)]
+    sequence: u64,
+    #[serde(default)]
+    owner_id: Option<u64>,
+    #[serde(default)]
+    timestamp: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnedOrder {
+    side: String,
+    price: String,
+    sequence: u64,
+    timestamp_ms: Option<u64>,
+}
+
+fn owned_open_orders(state: &StateView, user_id: u64) -> Vec<OwnedOrder> {
+    state
+        .orders
+        .as_ref()
+        .map(|orders| {
+            orders
+                .items
+                .iter()
+                .filter(|item| {
+                    item.order
+                        .owner_id
+                        .is_none_or(|owner_id| owner_id == user_id)
+                })
+                .filter(|item| !item.order.side.is_empty() && item.order.sequence > 0)
+                .map(|item| OwnedOrder {
+                    side: item.order.side.clone(),
+                    price: item.order.price.clone(),
+                    sequence: item.order.sequence,
+                    timestamp_ms: item.order.timestamp,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize)]
@@ -810,7 +881,7 @@ impl Bff {
     ) -> Result<(String, Option<u64>)> {
         let body = json!({
             "side": side.as_str(),
-            "user_id": config.spot_maker_user,
+            "user_id": config.user_id,
             "target": target,
             "type": "Limit",
             "tif": "GTC",
@@ -874,19 +945,19 @@ impl Bff {
         Ok((state, sequence))
     }
 
-    async fn cancel_spot_order(
+    async fn cancel_order(
         &self,
         user_id: u64,
         target: &str,
-        side: Side,
-        price: Decimal,
+        side: &str,
+        price: &str,
         sequence: u64,
     ) -> Result<()> {
         let body = json!({
             "user_id": user_id,
             "target": target,
-            "side": side.as_str(),
-            "price": fmt_decimal(price),
+            "side": side,
+            "price": price,
             "sequence": sequence,
             "client_request_id": format!("trade-sim-cancel-{}-{sequence}", now_ms()),
         });
@@ -976,12 +1047,20 @@ struct Simulator {
     options_cursor: usize,
     options_quote_asset: String,
     last_fund_check: Instant,
+    recovery: HashMap<Asset, RecoveryBackoff>,
+    last_order_sweep: Instant,
     stats: Stats,
     cycle: u64,
 }
 
 impl Simulator {
     fn new(config: SimConfig, bff: Bff) -> Self {
+        let initial = Duration::from_millis(config.recovery_initial_ms);
+        let max = Duration::from_millis(config.recovery_max_ms);
+        let recovery = [Asset::Spot, Asset::Perp, Asset::Options]
+            .into_iter()
+            .map(|asset| (asset, RecoveryBackoff::new(initial, max)))
+            .collect();
         Self {
             config,
             bff,
@@ -992,8 +1071,122 @@ impl Simulator {
             options_cursor: 0,
             options_quote_asset: "USD".to_string(),
             last_fund_check: Instant::now(),
+            recovery,
+            last_order_sweep: Instant::now(),
             stats: Stats::default(),
             cycle: 0,
+        }
+    }
+
+    fn asset_ready(&mut self, asset: Asset) -> bool {
+        let gate = self
+            .recovery
+            .get_mut(&asset)
+            .expect("asset recovery state missing")
+            .poll(Instant::now());
+        match gate {
+            RecoveryGate::Ready { retried } => {
+                if retried {
+                    info!(
+                        "trade sim {} recovery retry (attempt {})",
+                        asset.as_str(),
+                        self.recovery
+                            .get(&asset)
+                            .map_or(1, RecoveryBackoff::attempts)
+                    );
+                }
+                true
+            }
+            RecoveryGate::Wait { .. } => false,
+        }
+    }
+
+    fn asset_success(&mut self, asset: Asset) {
+        let attempts = self
+            .recovery
+            .get(&asset)
+            .map_or(0, RecoveryBackoff::attempts);
+        if let Some(backoff) = self.recovery.get_mut(&asset) {
+            backoff.record_success();
+        }
+        if attempts > 0 {
+            info!(
+                "trade sim {} recovered after {attempts} failed attempt(s)",
+                asset.as_str()
+            );
+        }
+    }
+
+    fn asset_failure(&mut self, asset: Asset) {
+        let Some(backoff) = self.recovery.get_mut(&asset) else {
+            return;
+        };
+        let (delay, fresh) = backoff.record_failure(Instant::now());
+        if fresh {
+            debug!(
+                "trade sim {} backing off for {}ms before retrying",
+                asset.as_str(),
+                delay.as_millis()
+            );
+        }
+    }
+
+    /// Cancel resting orders left behind by a previous simulator process or
+    /// an interrupted spot self-trade cycle. Runs at startup and periodically
+    /// between cycles so the simulator never stacks stale quotes on itself.
+    async fn recover_stale_orders(&mut self) {
+        let config = self.config.clone();
+        let mut targets = Vec::new();
+        if config.has(Asset::Spot) {
+            targets.push(config.spot_target.clone());
+        }
+        if config.has(Asset::Perp) && !targets.contains(&config.perp_target) {
+            targets.push(config.perp_target.clone());
+        }
+        for target in targets {
+            let state = match self
+                .bff
+                .state(&target, config.book_depth, config.user_id)
+                .await
+            {
+                Ok(state) => state,
+                Err(error) => {
+                    debug!("trade sim stale order scan {target} failed: {error}");
+                    continue;
+                }
+            };
+            let stale = owned_open_orders(&state, config.user_id);
+            if stale.is_empty() {
+                continue;
+            }
+            info!(
+                "trade sim recovering {} stale {} order(s) for user {}",
+                stale.len(),
+                target,
+                config.user_id
+            );
+            for order in stale {
+                match self
+                    .bff
+                    .cancel_order(
+                        config.user_id,
+                        &target,
+                        &order.side,
+                        &order.price,
+                        order.sequence,
+                    )
+                    .await
+                {
+                    Ok(_) => info!(
+                        "trade sim cancelled stale {} order seq={} {} @ {}",
+                        target, order.sequence, order.side, order.price
+                    ),
+                    Err(error) => warn!(
+                        "trade sim stale {} order seq={} cleanup failed: {error}",
+                        target, order.sequence
+                    ),
+                }
+            }
         }
     }
 
@@ -1023,6 +1216,8 @@ impl Simulator {
                 self.options_contracts.first()
             );
         }
+        self.recover_stale_orders().await;
+        self.last_order_sweep = Instant::now();
         Ok(())
     }
 
@@ -1141,6 +1336,10 @@ impl Simulator {
     }
 
     async fn step(&mut self) {
+        if self.last_order_sweep.elapsed() >= Duration::from_millis(self.config.order_sweep_ms) {
+            self.recover_stale_orders().await;
+            self.last_order_sweep = Instant::now();
+        }
         if self.config.has(Asset::Spot) {
             self.trade_spot().await;
         }
@@ -1164,6 +1363,9 @@ impl Simulator {
     }
 
     async fn trade_spot(&mut self) {
+        if !self.asset_ready(Asset::Spot) {
+            return;
+        }
         let config = self.config.clone();
         let state = match self
             .bff
@@ -1173,6 +1375,7 @@ impl Simulator {
             Ok(state) => state,
             Err(error) => {
                 debug!("spot state failed: {error}");
+                self.asset_failure(Asset::Spot);
                 self.stats.errors += 1;
                 return;
             }
@@ -1219,6 +1422,7 @@ impl Simulator {
         {
             Ok(maker) => maker,
             Err(error) => {
+                self.asset_failure(Asset::Spot);
                 self.stats.errors += 1;
                 warn!(
                     "trade sim spot maker {} {} @ {} failed: {error}",
@@ -1231,6 +1435,7 @@ impl Simulator {
         };
         let (maker_state, maker_sequence) = maker;
         if normalized_state(&maker_state) != "open" && !is_filled_state(&maker_state) {
+            self.asset_failure(Asset::Spot);
             self.stats.errors += 1;
             warn!(
                 "trade sim spot maker {} {} @ {} not open: {maker_state}",
@@ -1261,6 +1466,7 @@ impl Simulator {
                     normalized.as_str(),
                     "rejected" | "cancelled" | "canceled" | "expired" | "unknown"
                 ) {
+                    self.asset_failure(Asset::Spot);
                     self.stats.errors += 1;
                     warn!(
                         "trade sim spot {} {} {} @ {} taker not filled: {state}",
@@ -1271,6 +1477,7 @@ impl Simulator {
                     );
                     false
                 } else {
+                    self.asset_success(Asset::Spot);
                     if is_filled_state(&state) {
                         self.stats.filled += 1;
                     } else {
@@ -1290,6 +1497,7 @@ impl Simulator {
                 }
             }
             Err(error) => {
+                self.asset_failure(Asset::Spot);
                 self.stats.errors += 1;
                 warn!(
                     "trade sim spot {} {} {} @ {} failed: {error}",
@@ -1305,27 +1513,32 @@ impl Simulator {
             self.spot_next = self.spot_next.opposite();
             return;
         }
-        if let Some(sequence) = maker_sequence
-            && let Err(error) = self
+        if let Some(sequence) = maker_sequence {
+            let maker_price = fmt_decimal(plan.price);
+            if let Err(error) = self
                 .bff
-                .cancel_spot_order(
-                    config.spot_maker_user,
+                .cancel_order(
+                    config.user_id,
                     &config.spot_target,
-                    plan.side,
-                    plan.price,
+                    plan.side.as_str(),
+                    &maker_price,
                     sequence,
                 )
                 .await
-        {
-            warn!(
-                "trade sim spot maker cleanup {} @ {} seq={sequence} failed: {error}",
-                plan.side.as_str(),
-                fmt_decimal(plan.price)
-            );
+            {
+                warn!(
+                    "trade sim spot maker cleanup {} @ {} seq={sequence} failed: {error}",
+                    plan.side.as_str(),
+                    maker_price
+                );
+            }
         }
     }
 
     async fn trade_perp(&mut self) {
+        if !self.asset_ready(Asset::Perp) {
+            return;
+        }
         let config = self.config.clone();
         let state = match self
             .bff
@@ -1335,6 +1548,7 @@ impl Simulator {
             Ok(state) => state,
             Err(error) => {
                 debug!("perp state failed: {error}");
+                self.asset_failure(Asset::Perp);
                 self.stats.errors += 1;
                 return;
             }
@@ -1351,6 +1565,7 @@ impl Simulator {
             Ok(position) => position,
             Err(error) => {
                 debug!("perp position failed: {error}");
+                self.asset_failure(Asset::Perp);
                 self.stats.errors += 1;
                 return;
             }
@@ -1401,14 +1616,21 @@ impl Simulator {
                 client_order_id,
             )
             .await;
-        if self.record_outcome("perp", &config.perp_target, &quote, &plan, result)
-            && !plan.reduce_only
-        {
+        let outcome = self.record_outcome("perp", &config.perp_target, &quote, &plan, result);
+        if outcome {
+            self.asset_success(Asset::Perp);
+        } else {
+            self.asset_failure(Asset::Perp);
+        }
+        if outcome && !plan.reduce_only {
             self.perp_next = self.perp_next.opposite();
         }
     }
 
     async fn trade_options(&mut self) {
+        if !self.asset_ready(Asset::Options) {
+            return;
+        }
         self.refresh_options_contracts().await;
         if self.config.trading_enabled && self.last_fund_check.elapsed() >= Duration::from_secs(30)
         {
@@ -1428,6 +1650,7 @@ impl Simulator {
             let symbol = self.options_contracts[index].clone();
             match self.try_trade_option(&symbol).await {
                 OptionOutcome::Placed { close } => {
+                    self.asset_success(Asset::Options);
                     self.options_cursor = if close { (index + 1) % len } else { index };
                     return;
                 }
@@ -1453,6 +1676,7 @@ impl Simulator {
             Ok(state) => state,
             Err(error) => {
                 debug!("options state {symbol} failed: {error}");
+                self.asset_failure(Asset::Options);
                 return OptionOutcome::Skip;
             }
         };
@@ -1468,6 +1692,7 @@ impl Simulator {
             Ok(position) => position,
             Err(error) => {
                 debug!("options position {symbol} failed: {error}");
+                self.asset_failure(Asset::Options);
                 return OptionOutcome::Skip;
             }
         };
@@ -1510,6 +1735,7 @@ impl Simulator {
                 close: plan.side == Side::Sell,
             }
         } else {
+            self.asset_failure(Asset::Options);
             OptionOutcome::Skip
         }
     }
@@ -1759,5 +1985,28 @@ mod tests {
         );
         assert!(parse_assets("bonds").is_err());
         assert!(parse_assets(" ").is_err());
+    }
+
+    #[test]
+    fn owned_open_orders_are_parsed_for_stale_order_recovery() {
+        let state: StateView = serde_json::from_value(json!({
+            "orders": {
+                "items": [
+                    {"order": {"side": "Buy", "price": "1.2499", "sequence": 7, "owner_id": 2, "timestamp": 123}},
+                    {"order": {"side": "Sell", "price": "1.2518", "sequence": 8, "owner_id": 1}}
+                ]
+            }
+        }))
+        .unwrap();
+        let orders = owned_open_orders(&state, 2);
+        assert_eq!(
+            orders,
+            vec![OwnedOrder {
+                side: "Buy".into(),
+                price: "1.2499".into(),
+                sequence: 7,
+                timestamp_ms: Some(123),
+            }]
+        );
     }
 }

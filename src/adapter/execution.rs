@@ -51,6 +51,7 @@ struct OrderContext {
     filled_quantity: Decimal,
     accepted: bool,
     pending_amend: bool,
+    amend_token: u64,
     last_event_id: Option<EventId>,
 }
 
@@ -60,10 +61,21 @@ struct ExecutionState {
     sequences: HashMap<u64, ClientOrderId>,
     /// Engine sequences confirmed by an `amended` venue event.
     applied_amends: HashSet<u64>,
+    next_amend_token: u64,
     cursor: Option<EventId>,
     last_account_json: Option<String>,
     base_currency: Option<Currency>,
     quote_currency: Option<Currency>,
+}
+
+fn clear_pending_amend(state: &SharedState, client_order_id: &ClientOrderId, token: u64) {
+    let mut state = state.lock().expect("execution state poisoned");
+    if let Some(context) = state.orders.get_mut(client_order_id)
+        && context.amend_token == token
+    {
+        context.pending_amend = false;
+        context.amend_intent_id = None;
+    }
 }
 
 pub struct DemoExecutionClient {
@@ -243,9 +255,9 @@ impl DemoExecutionClient {
                 return Ok(());
             }
             Err(error) => {
-                log::warn!(
-                    "ambiguous submit outcome for {client_order_id}: {error}; awaiting intent/event recovery"
-                );
+                let reason = format!("submit outcome unresolved: {error}");
+                log::warn!("ambiguous submit outcome for {client_order_id}: {error}; retrying");
+                Self::reject_submit(&state, &emitter, client_order_id, &reason);
                 return Ok(());
             }
         };
@@ -270,8 +282,10 @@ impl DemoExecutionClient {
                 match wait_for_intent(&http, intent_id, IntentOperation::Submit, None).await {
                     Ok(intent) => Some(intent),
                     Err(error) => {
-                        log::warn!("unable to poll submit intent {intent_id}: {error}");
-                        None
+                        let reason = format!("submit intent {intent_id} unresolved: {error}");
+                        log::warn!("unable to poll submit intent {intent_id}: {error}; retrying");
+                        Self::reject_submit(&state, &emitter, client_order_id, &reason);
+                        return Ok(());
                     }
                 }
             }
@@ -295,7 +309,12 @@ impl DemoExecutionClient {
         if let Some(sequence) = sequence {
             Self::accept_order(&state, &emitter, client_order_id, sequence);
         } else {
-            log::warn!("submit for {client_order_id} has no engine sequence yet: {response:?}");
+            Self::reject_submit(
+                &state,
+                &emitter,
+                client_order_id,
+                "submit intent unresolved without an engine sequence",
+            );
         }
         Ok(())
     }
@@ -367,7 +386,13 @@ impl DemoExecutionClient {
                 return Ok(());
             }
             Err(error) => {
-                log::warn!("ambiguous cancel outcome for {client_order_id}: {error}");
+                emitter.emit_order_cancel_rejected(
+                    &order,
+                    Some(venue_order_id),
+                    &format!("cancel outcome unresolved: {error}"),
+                    get_atomic_clock_realtime().get_time_ns(),
+                    Some(causation_id),
+                );
                 return Ok(());
             }
         };
@@ -415,7 +440,13 @@ impl DemoExecutionClient {
                         Some(causation_id),
                     );
                 }
-                Err(error) => log::warn!("unable to poll cancel intent {intent_id}: {error}"),
+                Err(error) => emitter.emit_order_cancel_rejected(
+                    &order,
+                    Some(venue_order_id),
+                    &format!("cancel intent {intent_id} unresolved: {error}"),
+                    get_atomic_clock_realtime().get_time_ns(),
+                    Some(causation_id),
+                ),
             }
         } else {
             emitter.emit_order_canceled(
@@ -585,6 +616,7 @@ impl ExecutionClient for DemoExecutionClient {
             filled_quantity: Decimal::ZERO,
             accepted: false,
             pending_amend: false,
+            amend_token: 0,
             last_event_id: None,
         };
         self.state
@@ -772,46 +804,84 @@ impl ExecutionClient for DemoExecutionClient {
             return Ok(());
         }
 
+        let mut duplicate_venue_order_id = None;
+        let (token, latest_venue_order_id) = {
+            let mut state = self.state.lock().expect("execution state poisoned");
+            state.next_amend_token = state.next_amend_token.wrapping_add(1).max(1);
+            let token = state.next_amend_token;
+            let Some(context) = state.orders.get_mut(&cmd.client_order_id) else {
+                return Ok(());
+            };
+            let latest = context.venue_order_id.unwrap_or(venue_order_id);
+            if context.pending_amend {
+                duplicate_venue_order_id = Some(latest);
+                (token, latest)
+            } else {
+                context.pending_amend = true;
+                context.amend_token = token;
+                context.amend_intent_id = None;
+                (token, latest)
+            }
+        };
+        if let Some(venue_order_id) = duplicate_venue_order_id {
+            self.emitter.emit_order_modify_rejected(
+                &order,
+                Some(venue_order_id),
+                "amend already in flight",
+                get_atomic_clock_realtime().get_time_ns(),
+                Some(cmd.command_id),
+            );
+            return Ok(());
+        }
+
         let http = self.http.clone();
         let emitter = self.emitter.clone();
         let state = Arc::clone(&self.state);
         self.spawn_task("modify_order", async move {
-            let current_price = state
-                .lock()
-                .expect("execution state poisoned")
-                .orders
-                .get(&cmd.client_order_id)
-                .map(|context| context.current_price)
-                .or_else(|| order.price().map(|price| price.as_decimal()))
-                .unwrap_or_default();
-            // The venue assigns a fresh engine sequence on every accepted
-            // amend; always target the latest one rather than the sequence
-            // captured in the original command.
-            let latest_venue_order_id = {
+            let (current_price, current_total, filled_quantity) = {
                 let state = state.lock().expect("execution state poisoned");
-                state
-                    .orders
-                    .get(&cmd.client_order_id)
-                    .and_then(|context| context.venue_order_id)
-                    .unwrap_or(venue_order_id)
+                let Some(context) = state.orders.get(&cmd.client_order_id) else {
+                    return Ok(());
+                };
+                if context.amend_token != token || !context.pending_amend {
+                    return Ok(());
+                }
+                (
+                    context.current_price,
+                    context.current_quantity,
+                    context.filled_quantity,
+                )
             };
-            if let Some(context) = state
-                .lock()
-                .expect("execution state poisoned")
-                .orders
-                .get_mut(&cmd.client_order_id)
-            {
-                context.pending_amend = true;
-                context.amend_intent_id = None;
+            let desired_total = cmd.quantity.map_or(current_total, |q| q.as_decimal());
+            if cmd.quantity.is_some() && desired_total <= filled_quantity {
+                clear_pending_amend(&state, &cmd.client_order_id, token);
+                emitter.emit_order_modify_rejected(
+                    &order,
+                    Some(latest_venue_order_id),
+                    "amend quantity must exceed filled quantity",
+                    get_atomic_clock_realtime().get_time_ns(),
+                    Some(cmd.command_id),
+                );
+                return Ok(());
             }
+            // The BFF/perp ledger amend `volume` is the new open/remaining
+            // quantity, while Nautilus `ModifyOrder.quantity` is the new total
+            // quantity. Convert between the two using the fill state; when
+            // quantity is unchanged, omit it so the venue keeps its
+            // authoritative remaining volume.
+            let venue_new_volume = cmd
+                .quantity
+                .map(|_| (desired_total - filled_quantity).normalize().to_string());
+            let requested_price = cmd
+                .price
+                .unwrap_or_else(|| Price::from(current_price.to_string().as_str()));
             let response = http
                 .amend(
                     order_side_name(order.order_side())?,
                     &current_price.to_string(),
                     latest_venue_order_id.as_str().parse()?,
                     cmd.price.map(|price| price.as_decimal().to_string()),
-                    cmd.quantity
-                        .map(|quantity| quantity.as_decimal().to_string()),
+                    venue_new_volume,
                     format!("mm-amend-{}", UUID4::new()),
                 )
                 .await;
@@ -825,7 +895,9 @@ impl ExecutionClient for DemoExecutionClient {
             };
             if let Some(intent_id) = pending_intent_id.as_deref() {
                 let mut state = state.lock().expect("execution state poisoned");
-                if let Some(context) = state.orders.get_mut(&cmd.client_order_id) {
+                if let Some(context) = state.orders.get_mut(&cmd.client_order_id)
+                    && context.amend_token == token
+                {
                     context.amend_intent_id = Some(intent_id.to_string());
                 }
             }
@@ -838,9 +910,6 @@ impl ExecutionClient for DemoExecutionClient {
                 }
                 None => None,
             };
-            let requested_price = cmd
-                .price
-                .unwrap_or_else(|| Price::from(current_price.to_string().as_str()));
             let mut resolved_sequence = None;
             if let Some(intent) = &intent
                 && intent.amend.is_none()
@@ -876,20 +945,24 @@ impl ExecutionClient for DemoExecutionClient {
                     .applied_amends
                     .remove(&expected);
             }
-            if let Some(context) = state
-                .lock()
-                .expect("execution state poisoned")
-                .orders
-                .get_mut(&cmd.client_order_id)
+            // A newer amend command may have superseded this task while it was
+            // waiting for the venue. Leave the newer task's state untouched.
             {
-                context.pending_amend = false;
-                context.amend_intent_id = None;
+                let state_guard = state.lock().expect("execution state poisoned");
+                if state_guard
+                    .orders
+                    .get(&cmd.client_order_id)
+                    .is_none_or(|context| context.amend_token != token)
+                {
+                    return Ok(());
+                }
             }
             match response {
                 Ok(response) => {
                     if let Some(reason) = response.rejection_reason()
                         && !response.is_pending()
                     {
+                        clear_pending_amend(&state, &cmd.client_order_id, token);
                         if missing_ledger_intent(&reason) {
                             // The venue no longer knows this order (typically a
                             // ledger reset). Close it locally so the strategy
@@ -910,7 +983,7 @@ impl ExecutionClient for DemoExecutionClient {
                         } else {
                             emitter.emit_order_modify_rejected(
                                 &order,
-                                Some(venue_order_id),
+                                Some(latest_venue_order_id),
                                 &reason,
                                 get_atomic_clock_realtime().get_time_ns(),
                                 Some(cmd.command_id),
@@ -925,9 +998,10 @@ impl ExecutionClient for DemoExecutionClient {
                                 Some("rejected" | "failed" | "error")
                             ))
                     {
+                        clear_pending_amend(&state, &cmd.client_order_id, token);
                         emitter.emit_order_modify_rejected(
                             &order,
-                            Some(venue_order_id),
+                            Some(latest_venue_order_id),
                             "amend was rejected by the venue",
                             get_atomic_clock_realtime().get_time_ns(),
                             Some(cmd.command_id),
@@ -937,16 +1011,33 @@ impl ExecutionClient for DemoExecutionClient {
                     let new_sequence = resolved_sequence
                         .or_else(|| intent.as_ref().and_then(|intent| intent.engine_sequence))
                         .or(response.sequence)
-                        .unwrap_or(venue_order_id.as_str().parse()?);
-                    let new_price = requested_price;
-                    let new_quantity = cmd.quantity.unwrap_or_else(|| order.quantity());
+                        .unwrap_or(latest_venue_order_id.as_str().parse()?);
                     let new_venue_id = VenueOrderId::from(new_sequence.to_string());
+                    let already_applied = state
+                        .lock()
+                        .expect("execution state poisoned")
+                        .orders
+                        .get(&cmd.client_order_id)
+                        .is_some_and(|context| {
+                            context.venue_order_id == Some(new_venue_id)
+                                && context.current_price == requested_price.as_decimal()
+                        });
+                    clear_pending_amend(&state, &cmd.client_order_id, token);
+                    if already_applied {
+                        // The event poller already applied and emitted this
+                        // amended transition; avoid a duplicate OrderUpdated.
+                        return Ok(());
+                    }
+                    let new_quantity =
+                        Quantity::from(desired_total.normalize().to_string().as_str());
                     {
                         let mut state = state.lock().expect("execution state poisoned");
                         if let Some(context) = state.orders.get_mut(&cmd.client_order_id) {
-                            context.current_price = new_price.as_decimal();
-                            context.current_quantity = new_quantity.as_decimal();
+                            context.current_price = requested_price.as_decimal();
+                            context.current_quantity = desired_total;
                             context.venue_order_id = Some(new_venue_id);
+                            context.pending_amend = false;
+                            context.amend_intent_id = None;
                         }
                         state
                             .sequences
@@ -957,13 +1048,14 @@ impl ExecutionClient for DemoExecutionClient {
                         &order,
                         new_venue_id,
                         new_quantity,
-                        Some(new_price),
+                        Some(requested_price),
                         None,
                         None,
                         get_atomic_clock_realtime().get_time_ns(),
                     );
                 }
                 Err(VenueError::Api { message, .. }) if missing_ledger_intent(&message) => {
+                    clear_pending_amend(&state, &cmd.client_order_id, token);
                     forget_vanished_order(
                         &state,
                         &emitter,
@@ -978,14 +1070,26 @@ impl ExecutionClient for DemoExecutionClient {
                         &requested_price.to_string(),
                     );
                 }
-                Err(VenueError::Api { message, .. }) => emitter.emit_order_modify_rejected(
-                    &order,
-                    Some(venue_order_id),
-                    &message,
-                    get_atomic_clock_realtime().get_time_ns(),
-                    Some(cmd.command_id),
-                ),
-                Err(error) => log::warn!("ambiguous modify outcome: {error}"),
+                Err(VenueError::Api { message, .. }) => {
+                    clear_pending_amend(&state, &cmd.client_order_id, token);
+                    emitter.emit_order_modify_rejected(
+                        &order,
+                        Some(latest_venue_order_id),
+                        &message,
+                        get_atomic_clock_realtime().get_time_ns(),
+                        Some(cmd.command_id),
+                    );
+                }
+                Err(error) => {
+                    clear_pending_amend(&state, &cmd.client_order_id, token);
+                    emitter.emit_order_modify_rejected(
+                        &order,
+                        Some(latest_venue_order_id),
+                        &format!("modify outcome unresolved: {error}"),
+                        get_atomic_clock_realtime().get_time_ns(),
+                        Some(cmd.command_id),
+                    );
+                }
             }
             Ok(())
         });
@@ -1466,6 +1570,8 @@ async fn poll_execution_state(
     event_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     account_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     orphan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut event_failures = 0u64;
+    let mut account_failures = 0u64;
 
     loop {
         tokio::select! {
@@ -1487,13 +1593,29 @@ async fn poll_execution_state(
                 )
                 .await
                 {
-                    log::warn!("account refresh failed: {error}");
+                    account_failures += 1;
+                    if account_failures == 1 || account_failures.is_multiple_of(30) {
+                        log::warn!(
+                            "account refresh failed ({account_failures} consecutive): {error}"
+                        );
+                    } else {
+                        log::debug!("account refresh failed: {error}");
+                    }
+                } else if account_failures > 0 {
+                    log::info!("account refresh recovered after {account_failures} failures");
+                    account_failures = 0;
                 }
             }
             _ = event_interval.tick() => {
                 let cursor = state.lock().expect("execution state poisoned").cursor;
                 match http.events(cursor, 500).await {
                     Ok(response) => {
+                        if event_failures > 0 {
+                            log::info!(
+                                "event polling recovered after {event_failures} failures"
+                            );
+                            event_failures = 0;
+                        }
                         if let Some(oldest) = response.oldest_event_id
                             && cursor.is_some_and(|cursor| oldest > cursor)
                         {
@@ -1506,7 +1628,16 @@ async fn poll_execution_state(
                             state.lock().expect("execution state poisoned").cursor = Some(next);
                         }
                     }
-                    Err(error) => log::warn!("event polling failed: {error}"),
+                    Err(error) => {
+                        event_failures += 1;
+                        if event_failures == 1 || event_failures.is_multiple_of(40) {
+                            log::warn!(
+                                "event polling failed ({event_failures} consecutive): {error}"
+                            );
+                        } else {
+                            log::debug!("event polling failed: {error}");
+                        }
+                    }
                 }
             }
         }
@@ -1577,6 +1708,11 @@ enum ExecutionAction {
     },
 }
 
+fn quantity_from_decimal(value: Decimal) -> Quantity {
+    Quantity::from_decimal(value)
+        .unwrap_or_else(|_| Quantity::from(value.normalize().to_string().as_str()))
+}
+
 fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, event: MatchEvent) {
     let Some(event_id) = event.event_id else {
         return;
@@ -1596,11 +1732,14 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
                 (event.order_sequence, LiquiditySide::Taker),
                 (event.counterparty_sequence, LiquiditySide::Maker),
             ] {
-                if let Some(sequence) = sequence
-                    && let Some(action) =
-                        fill_action(&mut state, &event, event_id, sequence, liquidity_side)
-                {
-                    actions.push(action);
+                if let Some(sequence) = sequence {
+                    actions.extend(fill_action(
+                        &mut state,
+                        &event,
+                        event_id,
+                        sequence,
+                        liquidity_side,
+                    ));
                 }
             }
             return_actions(actions)
@@ -1611,46 +1750,93 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
             if event.kind == "amended" {
                 state.applied_amends.insert(sequence);
             }
-            let Some(client_order_id) = state.sequences.get(&sequence).copied() else {
+            let lookup_sequence =
+                if event.kind == "amended" && !state.sequences.contains_key(&sequence) {
+                    event.previous_sequence
+                } else {
+                    Some(sequence)
+                };
+            let Some(lookup_sequence) = lookup_sequence else {
                 return;
             };
-            let Some(context) = state.orders.get_mut(&client_order_id) else {
+            let Some(client_order_id) = state.sequences.get(&lookup_sequence).copied() else {
                 return;
             };
-            if context.last_event_id == Some(event_id) {
-                return;
-            }
-            context.last_event_id = Some(event_id);
-            let order = context.order.clone();
-            let venue_order_id = context.venue_order_id;
             let terminal = matches!(event.kind.as_str(), "cancelled" | "expired" | "rejected");
-            let action = match event.kind.as_str() {
-                "rested" if !context.accepted => {
-                    context.accepted = true;
-                    venue_order_id.map(|id| ExecutionAction::Accepted(order, id))
+            let action = {
+                let Some(context) = state.orders.get_mut(&client_order_id) else {
+                    return;
+                };
+                if context.last_event_id == Some(event_id) {
+                    return;
                 }
-                "rested" => None,
-                "amended" => venue_order_id.map(|id| {
-                    ExecutionAction::Updated(
+                context.last_event_id = Some(event_id);
+                let order = context.order.clone();
+                let venue_order_id = context.venue_order_id;
+                match event.kind.as_str() {
+                    "rested" if !context.accepted => {
+                        context.accepted = true;
+                        venue_order_id.map(|id| ExecutionAction::Accepted(order, id))
+                    }
+                    "rested" => None,
+                    "amended" => {
+                        let new_venue_id = VenueOrderId::from(sequence.to_string());
+                        let remaining = event
+                            .volume
+                            .as_deref()
+                            .and_then(|volume| volume.parse::<Decimal>().ok())
+                            .unwrap_or_else(|| {
+                                (context.current_quantity - context.filled_quantity)
+                                    .max(Decimal::ZERO)
+                            });
+                        let total_quantity = context.filled_quantity + remaining;
+                        let new_price = event.price.as_deref().map(Price::from);
+                        let price_decimal = new_price.map(|price| price.as_decimal());
+                        let changed = context.venue_order_id != Some(new_venue_id)
+                            || price_decimal.is_some_and(|price| context.current_price != price)
+                            || context.current_quantity != total_quantity;
+                        context.venue_order_id = Some(new_venue_id);
+                        context.accepted = true;
+                        context.current_quantity = total_quantity;
+                        if let Some(price) = price_decimal {
+                            context.current_price = price;
+                        }
+                        context.pending_amend = false;
+                        context.amend_intent_id = None;
+                        if changed {
+                            Some(ExecutionAction::Updated(
+                                order,
+                                new_venue_id,
+                                quantity_from_decimal(total_quantity),
+                                new_price,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    "cancelled" => Some(ExecutionAction::Canceled(order, venue_order_id)),
+                    "expired" => Some(ExecutionAction::Expired(order, venue_order_id)),
+                    "rejected" => Some(ExecutionAction::Rejected(
                         order,
-                        id,
-                        Quantity::from(event.volume.clone().unwrap_or_default().as_str()),
-                        event.price.map(|price| Price::from(price.as_str())),
-                    )
-                }),
-                "cancelled" => Some(ExecutionAction::Canceled(order, venue_order_id)),
-                "expired" => Some(ExecutionAction::Expired(order, venue_order_id)),
-                "rejected" => Some(ExecutionAction::Rejected(
-                    order,
-                    event
-                        .reason
-                        .unwrap_or_else(|| "venue rejected order".to_string()),
-                )),
-                _ => None,
+                        event
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "venue rejected order".to_string()),
+                    )),
+                    _ => None,
+                }
             };
+            if event.kind == "amended" && !terminal {
+                state
+                    .sequences
+                    .retain(|_, mapped| *mapped != client_order_id);
+                state.sequences.insert(sequence, client_order_id);
+            }
             if terminal {
                 state.orders.remove(&client_order_id);
-                state.sequences.remove(&sequence);
+                state
+                    .sequences
+                    .retain(|_, mapped| *mapped != client_order_id);
             }
             action.into_iter().collect()
         }
@@ -1716,36 +1902,54 @@ fn fill_action(
     event_id: EventId,
     sequence: u64,
     liquidity_side: LiquiditySide,
-) -> Option<ExecutionAction> {
+) -> Vec<ExecutionAction> {
     let Some(client_order_id) = state.sequences.get(&sequence).copied() else {
         log::debug!("fill ignored: no client mapping for sequence {sequence}");
-        return None;
+        return Vec::new();
     };
     let base_currency = state.base_currency.unwrap_or(Currency::GBP());
     let quote_currency = state.quote_currency.unwrap_or(Currency::USD());
     let Some(context) = state.orders.get_mut(&client_order_id) else {
         log::debug!("fill ignored: no order context for {client_order_id}");
-        return None;
+        return Vec::new();
     };
     if context.last_event_id == Some(event_id) {
         log::debug!("fill ignored: duplicate event {event_id:?} for {client_order_id}");
-        return None;
+        return Vec::new();
     }
     context.last_event_id = Some(event_id);
     let Some(venue_order_id) = context.venue_order_id else {
         log::debug!("fill ignored: no venue order ID for {client_order_id}");
-        return None;
+        return Vec::new();
     };
     let Some(volume) = event.volume.clone() else {
         log::debug!("fill ignored: no volume for {client_order_id}");
-        return None;
+        return Vec::new();
     };
     let Some(raw_price) = event.price.clone() else {
         log::debug!("fill ignored: no price for {client_order_id}");
-        return None;
+        return Vec::new();
     };
     let quantity = Quantity::from(volume.as_str());
     let price = Price::from(raw_price.as_str());
+    let mut actions = Vec::with_capacity(2);
+    let remaining = context.current_quantity - context.filled_quantity;
+    if quantity.as_decimal() > remaining {
+        // Recover from a missed amend/resize by widening the tracked total
+        // before applying the venue's fill instead of letting the execution
+        // engine reject the fill and leave the order diverged.
+        let widened = context.filled_quantity + quantity.as_decimal();
+        log::warn!(
+            "fill for {client_order_id} exceeds tracked remaining ({remaining}); widening order quantity to {widened}"
+        );
+        context.current_quantity = widened;
+        actions.push(ExecutionAction::Updated(
+            context.order.clone(),
+            venue_order_id,
+            quantity_from_decimal(widened),
+            None,
+        ));
+    }
     context.filled_quantity += quantity.as_decimal();
     let terminal = context.filled_quantity >= context.current_quantity;
     let commission =
@@ -1765,11 +1969,14 @@ fn fill_action(
         sequence,
         client_order_id
     );
+    actions.push(action);
     if terminal {
         state.orders.remove(&client_order_id);
-        state.sequences.remove(&sequence);
+        state
+            .sequences
+            .retain(|_, mapped| *mapped != client_order_id);
     }
-    Some(action)
+    actions
 }
 
 fn commission_for_event(
@@ -1911,6 +2118,7 @@ mod tests {
             kind: "fill".into(),
             order_sequence: Some(2),
             counterparty_sequence: Some(1),
+            previous_sequence: None,
             side: Some("Buy".into()),
             price: Some("1.3".into()),
             volume: Some("1".into()),
@@ -2037,6 +2245,7 @@ mod tests {
                 filled_quantity: Decimal::ZERO,
                 accepted: false,
                 pending_amend: false,
+                amend_token: 0,
                 last_event_id: None,
             },
         );
@@ -2057,5 +2266,142 @@ mod tests {
         assert!(context.accepted);
         assert_eq!(context.venue_order_id.unwrap().as_str(), "42");
         assert_eq!(state.sequences.get(&42), Some(&client_order_id));
+    }
+
+    fn test_order(client_order_id: ClientOrderId) -> OrderAny {
+        nautilus_model::orders::OrderTestBuilder::new(OrderType::Limit)
+            .client_order_id(client_order_id)
+            .instrument_id(InstrumentId::from("BTCUSDT-PERP.MATCHENGINE"))
+            .side(OrderSide::Buy)
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from("0.0100"))
+            .build()
+    }
+
+    #[test]
+    fn amended_event_uses_filled_plus_remaining_total_quantity() {
+        let client_order_id = ClientOrderId::from("O-TEST-AMEND");
+        let order = test_order(client_order_id);
+        let state = Arc::new(Mutex::new(ExecutionState {
+            base_currency: Some(Currency::from("BTC")),
+            quote_currency: Some(Currency::from("USDT")),
+            ..Default::default()
+        }));
+        state.lock().unwrap().sequences.insert(11, client_order_id);
+        state.lock().unwrap().orders.insert(
+            client_order_id,
+            OrderContext {
+                order,
+                client_order_id,
+                venue_order_id: Some(VenueOrderId::from("11")),
+                intent_id: None,
+                amend_intent_id: Some("intent-1".into()),
+                current_price: dec!(100),
+                current_quantity: dec!(0.0011),
+                filled_quantity: dec!(0.0010),
+                accepted: true,
+                pending_amend: true,
+                amend_token: 1,
+                last_event_id: None,
+            },
+        );
+        let event: MatchEvent = serde_json::from_value(serde_json::json!({
+            "event_id": {"log_index": 10, "ordinal": 1},
+            "kind": "amended",
+            "order_sequence": 12,
+            "previous_sequence": 11,
+            "side": "Buy",
+            "price": "101.50",
+            "volume": "0.0001"
+        }))
+        .unwrap();
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            nautilus_model::identifiers::TraderId::from("TESTER-001"),
+            AccountId::from("MATCHENGINE-001"),
+            AccountType::Margin,
+            None,
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+
+        process_match_event(&emitter, &state, event);
+
+        let state = state.lock().unwrap();
+        let context = state.orders.get(&client_order_id).unwrap();
+        assert_eq!(context.current_quantity, dec!(0.0011));
+        assert_eq!(context.current_price, dec!(101.5));
+        assert_eq!(context.venue_order_id.unwrap().as_str(), "12");
+        assert!(!context.pending_amend);
+        assert_eq!(state.sequences.get(&12), Some(&client_order_id));
+        assert_eq!(state.sequences.get(&11), None);
+    }
+
+    #[test]
+    fn fill_widens_tracked_quantity_before_an_unexpected_overfill() {
+        let client_order_id = ClientOrderId::from("O-TEST-OVERFILL");
+        let order = test_order(client_order_id);
+        let mut state = ExecutionState {
+            base_currency: Some(Currency::from("BTC")),
+            quote_currency: Some(Currency::from("USDT")),
+            ..Default::default()
+        };
+        state.sequences.insert(5, client_order_id);
+        state.orders.insert(
+            client_order_id,
+            OrderContext {
+                order,
+                client_order_id,
+                venue_order_id: Some(VenueOrderId::from("5")),
+                intent_id: None,
+                amend_intent_id: None,
+                current_price: dec!(100),
+                current_quantity: dec!(0.0100),
+                filled_quantity: dec!(0.0080),
+                accepted: true,
+                pending_amend: false,
+                amend_token: 0,
+                last_event_id: None,
+            },
+        );
+        let event: MatchEvent = serde_json::from_value(serde_json::json!({
+            "event_id": {"log_index": 20, "ordinal": 0},
+            "kind": "fill",
+            "order_sequence": 5,
+            "counterparty_sequence": 6,
+            "side": "Buy",
+            "price": "100.00",
+            "volume": "0.0050",
+            "taker_fee": "0",
+            "maker_fee": "0",
+            "taker_fee_asset": "quote",
+            "maker_fee_asset": "quote"
+        }))
+        .unwrap();
+        let actions = fill_action(
+            &mut state,
+            &event,
+            EventId {
+                log_index: 20,
+                ordinal: 0,
+            },
+            5,
+            LiquiditySide::Maker,
+        );
+        assert_eq!(actions.len(), 2);
+        match &actions[0] {
+            ExecutionAction::Updated(_, _, quantity, _) => {
+                assert_eq!(quantity.as_decimal(), dec!(0.0130));
+            }
+            _ => panic!("expected updated action first"),
+        }
+        match &actions[1] {
+            ExecutionAction::Filled { quantity, .. } => {
+                assert_eq!(quantity.as_decimal(), dec!(0.0050));
+            }
+            _ => panic!("expected filled action second"),
+        }
+        assert!(!state.orders.contains_key(&client_order_id));
+        assert!(!state.sequences.contains_key(&5));
     }
 }
