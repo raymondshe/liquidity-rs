@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Supervise the spot maker, perp maker, and trade simulator.
+# Supervise the spot maker, perp maker, options maker and trade simulator.
 # Restarts any exited child and rotates oversized logs on restart.
 set -u
 
@@ -20,7 +20,15 @@ PIDS=()
 cleanup() {
   trap - TERM INT EXIT
   for pid in "${PIDS[@]:-}"; do
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    [ -n "$pid" ] || continue
+    pkill -TERM -P "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  sleep 1
+  for pid in "${PIDS[@]:-}"; do
+    [ -n "$pid" ] || continue
+    pkill -KILL -P "$pid" 2>/dev/null || true
+    kill -KILL "$pid" 2>/dev/null || true
   done
   rm -f "$PIDFILE"
   exit 0
@@ -61,7 +69,7 @@ supervise perp-mm liquidity-rs-perp.log \
   MM_ORDER_SIZE=0.001 MM_MAX_POSITION=0.05 MM_HALF_SPREAD=10 \
   MM_INVENTORY_SKEW=200 MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=2 \
   MM_DEPTH_SIZE_GROWTH=1.35 MM_DEPTH_SIZE_JITTER=0.15 MM_DEPTH_REFRESH_MS=4000 \
-  MM_REQUOTE_INTERVAL_MS=500 LIQUIDITY_LOG_LEVEL=info \
+  MM_REQUOTE_INTERVAL_MS=1000 LIQUIDITY_LOG_LEVEL=info \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
@@ -70,6 +78,17 @@ supervise trade-sim trade-sim.log \
   SIM_SPOT_SIZE=1 SIM_PERP_SIZE=0.001 SIM_PERP_LEVERAGE=5 \
   SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
   ./target/debug/trade_sim &
+PIDS+=("$!")
+
+supervise options-mm options-mm.log \
+  env OPTIONS_REST_URL=http://127.0.0.1:8080 OPTIONS_USER_ID=3 \
+  OPTIONS_UNDERLYING=QQQ OPTIONS_EXPIRIES=1798156800000,1797454800000 \
+  OPTIONS_TRADING_ENABLED=true OPTIONS_EDGE_BPS=30 \
+  OPTIONS_ORDER_SIZE=1 OPTIONS_MAX_POSITION=2 OPTIONS_LEVERAGE=5 \
+  OPTIONS_MAX_ACTIONS_PER_CYCLE=60 OPTIONS_REFRESH_MS=1000 \
+  OPTIONS_RECONCILE_EVERY=5 OPTIONS_MAX_OPEN_ORDERS=400 \
+  RUST_LOG=info \
+  ./target/debug/options_mm &
 PIDS+=("$!")
 
 wait

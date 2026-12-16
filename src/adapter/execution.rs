@@ -909,7 +909,7 @@ impl ExecutionClient for DemoExecutionClient {
         let state = Arc::clone(&self.state);
         let write_lock = self.write_lock.clone();
         self.spawn_task("modify_order", async move {
-            let _lock = match DemoExecutionClient::acquire_write_lock(&write_lock).await {
+            let write_guard = match DemoExecutionClient::acquire_write_lock(&write_lock).await {
                 Ok(lock) => lock,
                 Err(error) => {
                     clear_pending_amend(&state, &cmd.client_order_id, token);
@@ -995,6 +995,11 @@ impl ExecutionClient for DemoExecutionClient {
                 }
                 None => None,
             };
+            // The engine write and ledger bind are settled once the intent is
+            // complete. Release the cross-process venue lease before waiting
+            // for the local event poller or resolving a sequence from the
+            // venue book; those are reads and must not block other orders.
+            drop(write_guard);
             let mut resolved_sequence = None;
             if let Some(intent) = &intent
                 && intent.amend.is_none()
@@ -1650,7 +1655,7 @@ async fn wait_for_intent(
         if remaining.is_zero() {
             bail!("intent {intent_id} did not complete within 5 seconds");
         }
-        tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
+        tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
     }
 }
 

@@ -855,8 +855,7 @@ impl Bff {
             .and_then(Value::as_str)
             .unwrap_or("pending_submit")
             .to_string();
-        while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        loop {
             match self.get_value(&status_path, &[]).await {
                 Ok(status) => {
                     if let Some(state) = status.get("state").and_then(Value::as_str) {
@@ -868,6 +867,14 @@ impl Bff {
                 }
                 Err(error) => debug!("order status poll {status_path}: {error}"),
             }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(now)),
+            )
+            .await;
         }
         Ok(last)
     }

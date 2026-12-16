@@ -115,6 +115,13 @@ fn is_vanished_order_reason(reason: &str) -> bool {
         || reason.contains("unknown_sequence")
 }
 
+/// A venue amend can only set the new total quantity above the quantity
+/// already filled. Once fills reach the target size, keep the order's
+/// authoritative remainder and amend only its price.
+fn amend_quantity_changed(cached: Decimal, filled: Decimal, target: Decimal) -> bool {
+    target > filled && cached != target
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ActiveOrder {
     client_order_id: ClientOrderId,
@@ -408,16 +415,17 @@ impl SpotMarketMaker {
                     order.venue_order_id().is_none(),
                     order.price().map(|price| price.as_decimal()),
                     order.quantity().as_decimal(),
+                    order.filled_qty().as_decimal(),
                 )
             })
         };
         let cached = match state {
-            None | Some((true, _, _, _, _)) => {
+            None | Some((true, _, _, _, _, _)) => {
                 self.set_active(side, level, None);
                 return self.submit_level(side, level, target, instrument);
             }
-            Some((_, true, _, _, _)) | Some((_, _, true, _, _)) => return Ok(()),
-            Some((false, false, false, price, quantity)) => (price, quantity),
+            Some((_, true, _, _, _, _)) | Some((_, _, true, _, _, _)) => return Ok(()),
+            Some((false, false, false, price, quantity, filled)) => (price, quantity, filled),
         };
 
         match target {
@@ -429,7 +437,8 @@ impl SpotMarketMaker {
                 // the fields that changed so a price-only amend preserves the
                 // venue's authoritative remaining volume after partial fills.
                 let price_changed = cached.0 != Some(price.as_decimal());
-                let quantity_changed = cached.1 != quantity.as_decimal();
+                let quantity_changed =
+                    amend_quantity_changed(cached.1, cached.2, quantity.as_decimal());
                 if price_changed || quantity_changed {
                     self.modify_order(
                         current.client_order_id,
@@ -662,6 +671,18 @@ mod tests {
         for (before, after) in first.bids.iter().zip(motion.scales.bids.iter()) {
             assert!((*after - *before).abs() <= dec!(0.03));
         }
+    }
+
+    #[test]
+    fn skips_quantity_amend_once_fills_reach_target_size() {
+        // Partially filled order at total 1.07 with 1.00 filled, while depth
+        // jitter lowers the target total to 0.98: a quantity amend would ask
+        // the venue to reduce below the filled quantity and loop forever.
+        assert!(!amend_quantity_changed(dec!(1.07), dec!(1.00), dec!(0.98)));
+        assert!(!amend_quantity_changed(dec!(1.07), dec!(1.00), dec!(1.00)));
+        // Above the filled quantity, normal size updates still amend.
+        assert!(amend_quantity_changed(dec!(1.07), dec!(1.00), dec!(1.01)));
+        assert!(!amend_quantity_changed(dec!(1.01), dec!(1.00), dec!(1.01)));
     }
 
     #[test]
