@@ -1469,15 +1469,20 @@ fn intent_complete(
                 || intent.cancel.as_deref() == Some("done")
         }
         IntentOperation::Amend => {
-            // Spot reports `amend: done`; the perpetual ledger leaves `amend`
-            // null and instead assigns a fresh engine sequence once the
-            // replacement order is bound.
-            intent.amend.as_deref() == Some("done")
-                || (intent.amend.is_none()
-                    && intent.amend_pending == Some(false)
-                    && intent
-                        .engine_sequence
-                        .is_some_and(|sequence| Some(sequence) != previous_sequence))
+            // The spot dispatcher marks the amend outbox `done` as soon as it
+            // has written the engine request, before the ingestor confirms the
+            // `Amended` event and binds the new sequence. Waiting on `amend`
+            // alone can therefore return the old sequence while
+            // `amend_pending` is still true, causing the next amend to target a
+            // sequence the ledger no longer knows. Require the pending terms to
+            // be settled before completing either variant.
+            intent.amend_pending != Some(true)
+                && (intent.amend.as_deref() == Some("done")
+                    || (intent.amend.is_none()
+                        && intent.amend_pending == Some(false)
+                        && intent
+                            .engine_sequence
+                            .is_some_and(|sequence| Some(sequence) != previous_sequence)))
         }
     }
 }
@@ -2399,6 +2404,44 @@ mod tests {
         ));
         assert!(intent_complete(
             &intent(212, false),
+            IntentOperation::Amend,
+            Some(211)
+        ));
+    }
+
+    #[test]
+    fn spot_amend_waits_for_the_ingestor_to_confirm_and_bind() {
+        let intent = |sequence: u64, amend_pending: bool| OrderIntentResponse {
+            intent_id: "intent-1".into(),
+            state: "open".into(),
+            engine_sequence: Some(sequence),
+            cancel_pending: Some(false),
+            amend_pending: Some(amend_pending),
+            submit: Some("done".into()),
+            cancel: None,
+            amend: Some("done".into()),
+        };
+        // The dispatcher can mark the outbox done before the ingestor binds the
+        // replacement sequence. The still-pending old sequence must not be
+        // accepted as a completed amend.
+        assert!(!intent_complete(
+            &intent(211, true),
+            IntentOperation::Amend,
+            Some(211)
+        ));
+        assert!(!intent_complete(
+            &intent(212, true),
+            IntentOperation::Amend,
+            Some(211)
+        ));
+        assert!(intent_complete(
+            &intent(212, false),
+            IntentOperation::Amend,
+            Some(211)
+        ));
+        // A same-price volume reduction keeps its sequence.
+        assert!(intent_complete(
+            &intent(211, false),
             IntentOperation::Amend,
             Some(211)
         ));
