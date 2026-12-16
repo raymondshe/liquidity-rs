@@ -8,6 +8,12 @@ Rust-native liquidity provider for the local `matchengine-raft` exchange. It run
 
 The spot and perpetual bots use a custom out-of-tree Nautilus data/execution adapter. The options engine is separate because the options ledger exposes its own chain, mark and order APIs.
 
+## Architecture
+
+![liquidity-rs system architecture](docs/architecture.svg)
+
+Spot and perpetual market makers share the NautilusTrader LiveNode runtime, while the options engine and trade simulator run in separate processes. All order traffic uses the venue BFF HTTP API; spot/perpetual market data arrives over `/md/ws`; and local spot/perpetual venue writes are serialized per target by a file lease.
+
 ## Components
 
 | Binary | Product | Execution |
