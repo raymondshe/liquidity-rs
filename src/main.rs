@@ -140,11 +140,21 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|level| level.parse().ok())
         .unwrap_or(LevelFilter::Info);
-    let logging = LoggerConfig {
-        stdout_level,
-        use_tracing: true,
-        ..Default::default()
-    };
+    // Nautilus 0.69.0's risk engine uses saturating subtraction while sizing
+    // quantity-reduction deltas, producing benign warnings on every size
+    // decrease. Suppress that module by default; NAUTILUS_LOG can override.
+    let log_spec = std::env::var("NAUTILUS_LOG")
+        .unwrap_or_else(|_| format!("stdout={stdout_level};nautilus_model::types::quantity=Off"));
+    let mut logging = LoggerConfig::from_spec(&log_spec).unwrap_or_else(|error| {
+        eprintln!(
+            "invalid NAUTILUS_LOG spec ({error}); falling back to LIQUIDITY_LOG_LEVEL={stdout_level}"
+        );
+        LoggerConfig {
+            stdout_level,
+            ..Default::default()
+        }
+    });
+    logging.use_tracing = true;
     let mut node = LiveNode::builder(TraderId::from("LIQUIDITY-001"), Environment::Live)?
         .with_name("LIQUIDITY-RS-001")
         .with_logging(logging)

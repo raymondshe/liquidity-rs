@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt::Debug,
     time::{Duration, Instant},
 };
@@ -9,7 +10,8 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, TimeInForce},
     events::{
-        OrderAccepted, OrderCanceled, OrderExpired, OrderFilled, OrderModifyRejected, OrderRejected,
+        OrderAccepted, OrderCanceled, OrderExpired, OrderFilled, OrderModifyRejected,
+        OrderRejected, OrderUpdated,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
@@ -219,6 +221,25 @@ pub struct SpotMarketMaker {
     bid_orders: Vec<Option<ActiveOrder>>,
     ask_orders: Vec<Option<ActiveOrder>>,
     depth: DepthMotion,
+    amend_cooldowns: HashMap<ClientOrderId, AmendCooldown>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AmendCooldown {
+    attempts: u32,
+    until: Instant,
+}
+
+fn is_pending_amend_reason(reason: &str) -> bool {
+    let reason = normalized_reason(reason);
+    reason.contains("pending cancel or amend")
+        || reason.contains("amend_pending")
+        || reason.contains("amend is pending")
+}
+
+fn amend_cooldown_delay(attempts: u32, initial: Duration, max: Duration) -> Duration {
+    let shift = attempts.saturating_sub(1).min(3);
+    initial.saturating_mul(1u32 << shift).min(max)
 }
 
 impl SpotMarketMaker {
@@ -239,6 +260,7 @@ impl SpotMarketMaker {
             bid_orders: vec![None; levels],
             ask_orders: vec![None; levels],
             depth,
+            amend_cooldowns: HashMap::new(),
         }
     }
 
@@ -247,6 +269,7 @@ impl SpotMarketMaker {
     }
 
     fn remove_order(&mut self, client_order_id: ClientOrderId) {
+        self.amend_cooldowns.remove(&client_order_id);
         for orders in [&mut self.bid_orders, &mut self.ask_orders] {
             for slot in orders {
                 if slot.is_some_and(|order| order.client_order_id == client_order_id) {
@@ -440,6 +463,13 @@ impl SpotMarketMaker {
                 let quantity_changed =
                     amend_quantity_changed(cached.1, cached.2, quantity.as_decimal());
                 if price_changed || quantity_changed {
+                    if self
+                        .amend_cooldowns
+                        .get(&current.client_order_id)
+                        .is_some_and(|cooldown| cooldown.until > Instant::now())
+                    {
+                        return Ok(());
+                    }
                     self.modify_order(
                         current.client_order_id,
                         quantity_changed.then_some(quantity),
@@ -555,9 +585,32 @@ nautilus_strategy!(SpotMarketMaker, {
         }
     }
 
+    fn on_order_updated(&mut self, event: OrderUpdated) {
+        self.amend_cooldowns.remove(&event.client_order_id);
+    }
+
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
         let reason = event.reason.as_str();
-        if is_vanished_order_reason(reason) {
+        if is_pending_amend_reason(reason) {
+            // A venue-side pending amend can outlive the client's own request
+            // state. Back off per order instead of hammering the BFF every
+            // requote with immediate `pending cancel or amend` rejections.
+            let attempts = self
+                .amend_cooldowns
+                .get(&event.client_order_id)
+                .map_or(0, |cooldown| cooldown.attempts)
+                .saturating_add(1);
+            let base = Duration::from_millis(self.config.recovery_initial_ms.max(250));
+            let max = Duration::from_millis(self.config.recovery_max_ms.max(250));
+            let delay = amend_cooldown_delay(attempts, base, max);
+            self.amend_cooldowns.insert(
+                event.client_order_id,
+                AmendCooldown {
+                    attempts,
+                    until: Instant::now() + delay,
+                },
+            );
+        } else if is_vanished_order_reason(reason) {
             // The venue order is gone (for example filled before an amend was
             // applied). Drop the stale slot so the next requote submits a
             // replacement instead of retrying the terminal order forever.
@@ -686,6 +739,32 @@ mod tests {
     }
 
     #[test]
+    fn amend_cooldown_delay_doubles_to_the_cap() {
+        let initial = Duration::from_secs(1);
+        let max = Duration::from_secs(5);
+        assert_eq!(
+            amend_cooldown_delay(1, initial, max),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            amend_cooldown_delay(2, initial, max),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            amend_cooldown_delay(3, initial, max),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            amend_cooldown_delay(4, initial, max),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            amend_cooldown_delay(9, initial, max),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
     fn classifies_target_closed_and_vanished_reasons() {
         assert!(is_target_closed_reason("target_closed"));
         assert!(is_target_closed_reason("ledger_rejected: target_closed"));
@@ -694,6 +773,11 @@ mod tests {
             "perp mark is older than 5000 ms, new risk is halted"
         ));
         assert!(!is_retryable_venue_halt_reason("amend_pending"));
+        assert!(is_pending_amend_reason(
+            "order 42 has a pending cancel or amend"
+        ));
+        assert!(is_pending_amend_reason("amend_pending"));
+        assert!(!is_pending_amend_reason("amend_would_cross"));
         assert!(is_vanished_order_reason("order 42 is already terminal"));
         assert!(is_vanished_order_reason("order_terminal"));
         assert!(is_vanished_order_reason("no perp order for sequence 61532"));

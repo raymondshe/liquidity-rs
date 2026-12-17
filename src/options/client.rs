@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::Result;
 use reqwest::{Client, StatusCode};
@@ -6,8 +6,8 @@ use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 
 use super::model::{
-    AmendTicket, CancelView, ChainPage, ExchangeInfo, MarkView, OptionSymbol, OrderView,
-    OverviewResponse, PlaceResponse, PlaceTicket,
+    AmendTicket, CancelView, ChainPage, ExchangeInfo, MarkView, OptionContractSummary,
+    OptionSymbol, OrderView, OverviewResponse, PlaceResponse, PlaceTicket,
 };
 use serde::Deserialize;
 
@@ -85,6 +85,19 @@ impl OptionsClient {
         .await
     }
 
+    /// Full retained contract catalog, including expired/delisted contracts.
+    /// Used to resolve the symbol/expiry of stale open orders after a restart.
+    pub async fn contracts(
+        &self,
+        underlying: &str,
+    ) -> Result<Vec<OptionContractSummary>, OptionsError> {
+        self.get(
+            "/options/v1/contracts",
+            &[("underlying", underlying.to_string())],
+        )
+        .await
+    }
+
     pub async fn overview(&self, symbol: &str) -> Result<OverviewResponse, OptionsError> {
         self.get(
             "/options/v1/overview",
@@ -147,6 +160,69 @@ impl OptionsClient {
             )
             .await?;
         Ok(entries.into_iter().map(|entry| entry.order).collect())
+    }
+
+    /// Fetch every open order for the user/underlying from the paginated
+    /// options ledger. The BFF honours `underlying` as a scope filter and
+    /// returns at most 512 rows per page, signalling continuation through
+    /// `X-Options-Has-More` / `X-Options-Next-Before`. Omitting `symbol` is
+    /// essential: a symbol filter narrows the result to that single contract,
+    /// which makes whole-book reconciliation drop every other quote.
+    pub async fn all_open_orders(&self, underlying: &str) -> Result<Vec<OrderView>, OptionsError> {
+        let mut orders = Vec::new();
+        let mut before: Option<u64> = None;
+        let mut seen_cursors = HashSet::new();
+        let underlying = underlying.trim();
+        for _ in 0..200 {
+            let mut query = vec![
+                ("user_id", self.user_id.to_string()),
+                ("open", "true".to_string()),
+                ("limit", "512".to_string()),
+            ];
+            if !underlying.is_empty() {
+                query.push(("underlying", underlying.to_string()));
+            }
+            if let Some(cursor) = before {
+                query.push(("before", cursor.to_string()));
+            }
+            let response = self
+                .client
+                .get(format!("{}/options/v1/orders", self.base_url))
+                .query(&query)
+                .send()
+                .await?;
+            let status = response.status();
+            let has_more = response
+                .headers()
+                .get("x-options-has-more")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+            let next_before = response
+                .headers()
+                .get("x-options-next-before")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            let text = response.text().await?;
+            if !status.is_success() {
+                return Err(api_error(status, text));
+            }
+            let entries: Vec<super::model::OrderEntry> = serde_json::from_str(&text)?;
+            if entries.is_empty() {
+                break;
+            }
+            orders.extend(entries.into_iter().map(|entry| entry.order));
+            if !has_more {
+                break;
+            }
+            let Some(cursor) = next_before else {
+                break;
+            };
+            if !seen_cursors.insert(cursor) {
+                break;
+            }
+            before = Some(cursor);
+        }
+        Ok(orders)
     }
 
     pub async fn place(&self, ticket: &PlaceTicket) -> Result<PlaceResponse, OptionsError> {
@@ -275,26 +351,30 @@ impl OptionsClient {
         if status.is_success() {
             return serde_json::from_str(&text).map_err(OptionsError::InvalidJson);
         }
-        let message = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(|message| message.as_str())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| {
-                        value
-                            .get("message")
-                            .and_then(|message| message.as_str())
-                            .map(ToOwned::to_owned)
-                    })
-            })
-            .unwrap_or(text);
-        Err(OptionsError::Api {
-            status: status.as_u16(),
-            message,
+        Err(api_error(status, text))
+    }
+}
+
+fn api_error(status: StatusCode, text: String) -> OptionsError {
+    let message = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(|message| message.as_str())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    value
+                        .get("message")
+                        .and_then(|message| message.as_str())
+                        .map(ToOwned::to_owned)
+                })
         })
+        .unwrap_or(text);
+    OptionsError::Api {
+        status: status.as_u16(),
+        message,
     }
 }
 
@@ -327,4 +407,72 @@ pub fn is_unknown_order(error: &OptionsError) -> bool {
                 || message.contains("order_terminal")
                 || message.contains("options_unknown_order")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn all_open_orders_scopes_by_underlying_and_follows_pages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let Ok(read) = stream.read(&mut buffer).await else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                server_requests.lock().unwrap().push(first_line.clone());
+                let (headers, body) = if first_line.contains("before=10") {
+                    (
+                        "X-Options-Has-More: false\r\n",
+                        r#"[{"order":{"id":"3","contract":9,"state":"Open","side":"Sell","price":"3.00","volume":"1"}}]"#,
+                    )
+                } else {
+                    (
+                        "X-Options-Has-More: true\r\nX-Options-Next-Before: 10\r\n",
+                        r#"[{"order":{"id":"1","contract":7,"state":"Open","side":"Buy","price":"1.00","volume":"1"}},{"order":{"id":"2","contract":9,"state":"Open","side":"Buy","price":"2.00","volume":"1"}}]"#,
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = OptionsClient::new(&format!("http://{addr}"), 3).unwrap();
+        let orders = client.all_open_orders("QQQ").await.unwrap();
+        assert_eq!(
+            orders
+                .iter()
+                .map(|order| order.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "2", "3"]
+        );
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /options/v1/orders?"));
+        assert!(requests[0].contains("underlying=QQQ"));
+        assert!(!requests[0].contains("symbol="));
+        assert!(requests[1].contains("before=10"));
+        assert!(!requests[1].contains("symbol="));
+        server.abort();
+    }
 }

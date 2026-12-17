@@ -144,12 +144,12 @@ Observe only with `OPTIONS_TRADING_ENABLED=false`. The engine uses `RUST_LOG`, n
 Every cycle the engine reads `/eapi/v1/exchangeInfo` and:
 
 - Tracks every chain that expires after the cutoff (`OPTIONS_EXPIRY_CUTOFF_SECS`, 5 minutes by default) and inside the horizon (`OPTIONS_EXPIRY_HORIZON_DAYS`, 120 by default).
-- Cancels quotes and drops the chain once its expiry enters the cutoff window or disappears from the venue's chain list.
-- Adds a newly listed chain automatically; `Listed`/`PENDING` contracts are tracked but not quoted until the venue flips them to `TRADING`.
-- Keeps the previous ladder for one cycle if a chain read fails, so a transient pricer error cannot wipe the book.
+- When a chain enters the cutoff window (checked against the local clock even if `exchangeInfo` is unavailable), stops quoting it immediately, sweeps every open options order for that contract, and retries until the ledger confirms no open orders remain before expiry.
+- Drops the closed chain from the active set and adds newly listed chains automatically; `Listed`/`PENDING` contracts are tracked but not quoted until the venue flips them to `TRADING`.
+- Keeps the previous ladder for one cycle if a chain read fails, so a transient pricer error cannot wipe the book, and closes all current quotes if exchange info returns no contracts while waiting for the next listing.
 - Rotates its overview symbol when the front contract settles, so collateral and position reads keep working across the roll.
 
-`OPTIONS_EXPIRIES` is an optional allowlist for pinning an explicit set (for example, quoting only the monthly chain); leave it unset to rotate automatically. `OPTIONS_MAX_EXPIRIES` caps automatic discovery to the nearest N chains. The startup sweep still cancels every open options order for the user, so omitted chains go flat.
+`OPTIONS_EXPIRIES` is an optional list of pinned rolling slots (for example, keeping the monthly chain plus the front chain). Each slot stays pinned while its expiry is eligible; when a pinned expiry enters the cutoff or disappears, its slot is backfilled with the nearest eligible chain so the engine rolls to the new settlement date instead of going idle. Leave it unset to rotate automatically, and use `OPTIONS_MAX_EXPIRIES` to cap discovery to the nearest N chains. Startup reconciles and cancels every open options order for the user for a clean book.
 
 ### Collateral and coverage
 
@@ -177,7 +177,7 @@ Coverage is budget-limited: the engine keeps a broad ATM-weighted subset rather 
 
 ## Trade simulator
 
-`src/bin/trade_sim.rs` is a BFF-only volume simulator for every asset type. Each cycle it reads the live book from `/demo/api/state?target=…` and generates a round-trip print on user `2`. For **spot** it posts a post-only quote one tick inside the live spread and immediately takes it from the same user at the same price, so it never partially fills or races the fast-amending market maker. For **perpetual** and **options** it sends a marketable IOC limit order at the opposite best quote — buy at the best ask, sell at the best bid — sized to the lesser of its configured size and the best-level volume (or the whole best level with `SIM_TAKE_FULL_LEVEL`). Options rotate round-robin across every `TRADING` QQQ contract discovered from `/eapi/v1/exchangeInfo`.
+`src/bin/trade_sim.rs` is a BFF-only volume simulator for every asset type. Each cycle it reads the live book from `/demo/api/state?target=…` and generates a round-trip print on user `2`. For **spot** it posts a post-only quote one tick inside the live spread and immediately takes it from the same user at the same price, so it never partially fills or races the fast-amending market maker. For **perpetual** and **options** it sends a marketable IOC limit order at the opposite best quote — buy at the best ask, sell at the best bid — sized to the lesser of its configured size and the best-level volume (or the whole best level with `SIM_TAKE_FULL_LEVEL`). Options rotate round-robin across every `TRADING` QQQ contract discovered from `/eapi/v1/exchangeInfo`, dropping contracts inside the pre-expiry cutoff (`SIM_OPTIONS_EXPIRY_CUTOFF_SECS`, 300s default) and rolling to the newly listed settlement-date chain automatically; a pinned `SIM_OPTIONS_CONTRACTS` list falls back to the active trading set once all pins expire.
 
 ```shell
 SIM_TRADING_ENABLED=true \
@@ -210,7 +210,7 @@ set +a
 | `DEMO_TARGET` | `gbpusd` | Spot/perp venue target |
 | `DEMO_USER_ID` | `1` | Local ledger user |
 | `MM_TRADING_ENABLED` | `false` | Spot/perp order submission |
-| `LIQUIDITY_LOG_LEVEL` | `info` | Nautilus logger level |
+| `LIQUIDITY_LOG_LEVEL` | `info` | Nautilus logger level (`NAUTILUS_LOG` overrides the full logger spec; by default the benign `nautilus_model::types::quantity` warnings are suppressed) |
 
 ### Spot and perpetual
 
@@ -237,7 +237,7 @@ set +a
 |---|---|---|
 | `OPTIONS_REST_URL` | `http://127.0.0.1:8080` | Options/BFF REST root |
 | `OPTIONS_UNDERLYING` | `QQQ` | Option underlying |
-| `OPTIONS_EXPIRIES` | unset (auto) | Optional comma-separated allowlist; unset discovers every active chain |
+| `OPTIONS_EXPIRIES` | unset (auto) | Optional comma-separated pinned rolling slots; expired/missing slots backfill with nearest eligible chains |
 | `OPTIONS_MAX_EXPIRIES` | `0` | Nearest-N cap for automatic discovery (`0` = all) |
 | `OPTIONS_EXPIRY_HORIZON_DAYS` | `120` | Ignore chains expiring beyond this horizon |
 | `OPTIONS_EXPIRY_CUTOFF_SECS` | `300` | Stop quoting this long before expiry |
@@ -283,6 +283,7 @@ set +a
 | `SIM_OPTIONS_LEVERAGE` | `5` | Options leverage |
 | `SIM_OPTIONS_FUND_USD` | `100000` | Max spot→options top-up per funding check from the taker's spot quote balance (`0` disables) |
 | `SIM_OPTIONS_MIN_COLLATERAL` | `10000` | Top up when options available collateral is below this |
+| `SIM_OPTIONS_EXPIRY_CUTOFF_SECS` | `300` | Stop selecting option contracts this long before expiry |
 | `SIM_FUND_WAIT_MS` | `15000` | Funding settlement wait |
 | `SIM_MAX_OPTION_ATTEMPTS` | `16` | Contracts checked per cycle for a tradable BBO |
 | `SIM_MAX_CYCLES` | `0` | Stop after N cycles (`0` = continuous) |

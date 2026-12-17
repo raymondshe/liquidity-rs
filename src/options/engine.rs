@@ -133,6 +133,43 @@ struct ContractState {
 }
 
 #[derive(Clone, Debug)]
+struct KnownContract {
+    symbol: String,
+    expiry_ts: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ClosingContract {
+    symbol: String,
+    expiry_ts: u64,
+    since_ms: u64,
+    last_warn_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosingWarning {
+    NearExpiry,
+    Overdue,
+}
+
+/// Rate-limit closing warnings per contract: once per 10s while within the
+/// final 10s before expiry, then once per 5 minutes after expiry. Previously
+/// an expired contract with a stuck venue cancel logged every second forever.
+fn closing_warning_due(expiry_ts: u64, now_ms: u64, last_warn_ms: u64) -> Option<ClosingWarning> {
+    if expiry_ts == 0 {
+        return None;
+    }
+    let since_warn = now_ms.saturating_sub(last_warn_ms);
+    if now_ms >= expiry_ts {
+        (last_warn_ms == 0 || since_warn >= 300_000).then_some(ClosingWarning::Overdue)
+    } else if now_ms.saturating_add(10_000) >= expiry_ts {
+        (last_warn_ms == 0 || since_warn >= 10_000).then_some(ClosingWarning::NearExpiry)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
 enum Action {
     Place {
         symbol: String,
@@ -152,6 +189,17 @@ enum Action {
         order_id: String,
     },
 }
+
+#[derive(Clone, Copy, Debug)]
+struct PlaceBackoff {
+    attempts: u32,
+    retry_at_ms: u64,
+    last_log_ms: u64,
+}
+
+const PLACE_BACKOFF_INITIAL_MS: u64 = 2_000;
+const PLACE_BACKOFF_MAX_MS: u64 = 30_000;
+const PLACE_FAILURE_LOG_INTERVAL_MS: u64 = 60_000;
 
 #[derive(Clone, Debug)]
 struct ActionResult {
@@ -176,12 +224,16 @@ struct Engine {
     client: OptionsClient,
     contracts: HashMap<String, ContractState>,
     active_expiries: BTreeSet<u64>,
+    known_contracts: HashMap<u64, KnownContract>,
+    closing_contracts: HashMap<u64, ClosingContract>,
     available: Decimal,
     held: Decimal,
     underlying_price: Decimal,
     overview_symbol: Option<String>,
     cycles: u64,
+    startup_sweep_done: bool,
     pending_cancels: Vec<Action>,
+    place_backoff: HashMap<(String, Side), PlaceBackoff>,
 }
 
 impl Engine {
@@ -191,12 +243,16 @@ impl Engine {
             client,
             contracts: HashMap::new(),
             active_expiries: BTreeSet::new(),
+            known_contracts: HashMap::new(),
+            closing_contracts: HashMap::new(),
             available: Decimal::ZERO,
             held: Decimal::ZERO,
             underlying_price: Decimal::ZERO,
             overview_symbol: None,
             cycles: 0,
+            startup_sweep_done: false,
             pending_cancels: Vec::new(),
+            place_backoff: HashMap::new(),
         }
     }
 
@@ -235,7 +291,7 @@ impl Engine {
         self.refresh_overview().await;
         self.refresh_underlying().await;
         if self.config.trading_enabled {
-            self.sweep_open_orders().await;
+            self.startup_sweep_done = self.sweep_open_orders().await;
             // Let the venue books settle after cancelling the previous
             // ladder; otherwise the first placement can cross a book that is
             // still publishing the cancelled quotes.
@@ -280,12 +336,20 @@ impl Engine {
 
     async fn step(&mut self) -> Result<()> {
         self.refresh_contracts().await?;
+        self.close_expiring_orders().await;
+        if self.config.trading_enabled && !self.startup_sweep_done {
+            self.startup_sweep_done = self.sweep_open_orders().await;
+        }
         self.refresh_overview().await;
         self.refresh_underlying().await;
         if self.cycles.is_multiple_of(self.config.reconcile_every) {
             self.reconcile_all().await;
         }
-        let actions = self.plan_actions();
+        let actions = if self.config.trading_enabled && !self.startup_sweep_done {
+            Vec::new()
+        } else {
+            self.plan_actions()
+        };
         let action_count = actions.len();
         if !actions.is_empty() {
             let results = self.execute_actions(actions).await;
@@ -303,6 +367,10 @@ impl Engine {
     }
 
     async fn refresh_contracts(&mut self) -> Result<()> {
+        let now = now_ms();
+        // Enforce the cutoff locally even if exchangeInfo is unavailable so
+        // expiring ladders are always pulled before settlement.
+        self.enforce_expiry_cutoff(now);
         let info = match self.client.exchange_info().await {
             Ok(info) => info,
             Err(error) => {
@@ -323,16 +391,19 @@ impl Engine {
             .collect();
         if symbols.is_empty() {
             log::warn!(
-                "options exchange info lists no {} contracts; keeping the current chains",
+                "options exchange info lists no {} contracts; closing current quotes while waiting for the next listing",
                 self.config.underlying
             );
+            self.active_expiries.clear();
+            self.retire_rotated_contracts(&HashSet::new(), &HashSet::new(), &HashSet::new());
+            self.rotate_overview_symbol();
             return Ok(());
         }
 
         let selected = select_expiries(
             &symbols,
             &self.config.expiries,
-            now_ms(),
+            now,
             self.config.expiry_horizon_ms,
             self.config.expiry_cutoff_ms,
             self.config.max_expiries,
@@ -346,9 +417,16 @@ impl Engine {
             );
             self.active_expiries = next;
         }
-        let statuses: HashMap<String, String> = symbols
+        let active_symbols: Vec<&OptionSymbol> = symbols
             .iter()
             .filter(|symbol| self.active_expiries.contains(&symbol.expiry_date))
+            .collect();
+        let listed: HashSet<String> = active_symbols
+            .iter()
+            .map(|symbol| symbol.symbol.clone())
+            .collect();
+        let statuses: HashMap<String, String> = active_symbols
+            .iter()
             .map(|symbol| (symbol.symbol.clone(), symbol.status.to_ascii_lowercase()))
             .collect();
 
@@ -366,7 +444,15 @@ impl Engine {
         }
 
         let mut seen = HashSet::new();
+        let mut stopped_trading = Vec::new();
         for row in rows {
+            self.known_contracts.insert(
+                row.contract,
+                KnownContract {
+                    symbol: row.symbol.clone(),
+                    expiry_ts: row.expiry_ts,
+                },
+            );
             let status = statuses
                 .get(&row.symbol)
                 .cloned()
@@ -381,67 +467,359 @@ impl Engine {
             };
             let contract = contract_from_row(&row, right, status);
             seen.insert(contract.symbol.clone());
-            match self.contracts.get_mut(&contract.symbol) {
-                Some(state) => {
-                    state.contract = contract;
-                }
-                None => {
-                    self.contracts.insert(
+            if let Some(state) = self.contracts.get_mut(&contract.symbol) {
+                if state.contract.is_trading() && !contract.is_trading() {
+                    state.bid = None;
+                    state.ask = None;
+                    stopped_trading.push((
+                        contract.contract_id,
                         contract.symbol.clone(),
-                        ContractState {
-                            contract,
-                            bid: None,
-                            ask: None,
-                            position: Decimal::ZERO,
-                        },
-                    );
+                        contract.expiry_ts,
+                    ));
                 }
+                state.contract = contract;
+            } else {
+                self.contracts.insert(
+                    contract.symbol.clone(),
+                    ContractState {
+                        contract,
+                        bid: None,
+                        ask: None,
+                        position: Decimal::ZERO,
+                    },
+                );
             }
         }
-        self.retire_rotated_contracts(&seen, &fetched);
+        // exchangeInfo is authoritative for trading status even when the
+        // pricer chain momentarily omits the contract row.
+        for state in self.contracts.values_mut() {
+            let Some(status) = statuses.get(&state.contract.symbol) else {
+                continue;
+            };
+            if state.contract.status.eq_ignore_ascii_case(status) {
+                continue;
+            }
+            if state.contract.is_trading() && !status.eq_ignore_ascii_case("trading") {
+                state.bid = None;
+                state.ask = None;
+                stopped_trading.push((
+                    state.contract.contract_id,
+                    state.contract.symbol.clone(),
+                    state.contract.expiry_ts,
+                ));
+            }
+            state.contract.status = status.clone();
+        }
+        for (contract_id, symbol, expiry_ts) in stopped_trading {
+            self.track_closing_contract(contract_id, symbol, expiry_ts, "contract stopped trading");
+        }
+        self.retire_rotated_contracts(&seen, &fetched, &listed);
         self.rotate_overview_symbol();
         Ok(())
     }
 
-    /// Drop contracts whose chain left the active set, or whose expiry was
-    /// fetched successfully but no longer lists the contract. A failed chain
-    /// request keeps the previous state so a transient pricer failure cannot
-    /// wipe the ladder.
-    fn retire_rotated_contracts(&mut self, seen: &HashSet<String>, fetched: &HashSet<u64>) {
-        let retired: Vec<String> = self
+    fn track_closing_contract(
+        &mut self,
+        contract_id: u64,
+        symbol: String,
+        expiry_ts: u64,
+        reason: &str,
+    ) {
+        self.known_contracts
+            .entry(contract_id)
+            .or_insert_with(|| KnownContract {
+                symbol: symbol.clone(),
+                expiry_ts,
+            });
+        if let Some(existing) = self.closing_contracts.get_mut(&contract_id) {
+            if expiry_ts > 0 && (existing.expiry_ts == 0 || existing.symbol != symbol) {
+                existing.symbol = symbol;
+                existing.expiry_ts = expiry_ts;
+            }
+            return;
+        }
+        log::info!(
+            "options expiry close tracking contract={contract_id} symbol={symbol} expiry={expiry_ts} reason={reason}"
+        );
+        self.closing_contracts.insert(
+            contract_id,
+            ClosingContract {
+                symbol,
+                expiry_ts,
+                since_ms: now_ms(),
+                last_warn_ms: 0,
+            },
+        );
+    }
+
+    /// Resolve stale contract ids (for example an order left open on a chain
+    /// that expired before this process started) through the retained catalog.
+    async fn resolve_known_contracts(&mut self, ids: &HashSet<u64>) {
+        let missing: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.known_contracts.contains_key(id))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        match self.client.contracts(&self.config.underlying).await {
+            Ok(rows) => {
+                for row in rows {
+                    self.known_contracts.insert(
+                        row.contract_id,
+                        KnownContract {
+                            symbol: row.symbol,
+                            expiry_ts: row.expiry_ts,
+                        },
+                    );
+                }
+                for (contract_id, entry) in self.closing_contracts.iter_mut() {
+                    if let Some(known) = self.known_contracts.get(contract_id)
+                        && known.expiry_ts > 0
+                    {
+                        entry.symbol = known.symbol.clone();
+                        entry.expiry_ts = known.expiry_ts;
+                    }
+                }
+                let still_missing: Vec<u64> = missing
+                    .into_iter()
+                    .filter(|id| !self.known_contracts.contains_key(id))
+                    .collect();
+                if !still_missing.is_empty() {
+                    log::warn!(
+                        "options contract catalog has no entry for contract(s) {still_missing:?}"
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "unable to resolve options contract catalog for {}: {error}",
+                    self.config.underlying
+                );
+            }
+        }
+    }
+
+    /// Cancel every open order on an expiry that is leaving the selected
+    /// chains and verify the ledger reports none left. The sweep runs before
+    /// new quotes are planned so the expiring ladder is flat before expiry.
+    async fn close_expiring_orders(&mut self) {
+        let active_trading_ids: HashSet<u64> = self
+            .contracts
+            .values()
+            .filter(|state| state.contract.is_trading())
+            .map(|state| state.contract.contract_id)
+            .collect();
+        let reactivated: Vec<(u64, String)> = self
+            .closing_contracts
+            .iter()
+            .filter(|(contract_id, _)| active_trading_ids.contains(contract_id))
+            .map(|(contract_id, entry)| (*contract_id, entry.symbol.clone()))
+            .collect();
+        for (contract_id, symbol) in reactivated {
+            if self.closing_contracts.remove(&contract_id).is_some() {
+                log::info!(
+                    "options expiry close cleared for reactivated contract {symbol} (contract={contract_id})"
+                );
+            }
+        }
+        let periodic_scan = self
+            .cycles
+            .is_multiple_of(self.config.reconcile_every.max(1));
+        if self.closing_contracts.is_empty() && !periodic_scan {
+            return;
+        }
+        let open = match self.client.all_open_orders(&self.config.underlying).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("unable to verify expiring options orders: {error}");
+                return;
+            }
+        };
+        let active_ids: HashSet<u64> = self
+            .contracts
+            .values()
+            .map(|state| state.contract.contract_id)
+            .collect();
+        let mut still_open = HashSet::new();
+        let mut inactive_contracts = HashSet::new();
+        for order in open.iter().filter(|order| order.is_open()) {
+            let tracked = self.closing_contracts.contains_key(&order.contract);
+            if active_ids.contains(&order.contract) && !tracked {
+                continue;
+            }
+            still_open.insert(order.contract);
+            if !tracked {
+                inactive_contracts.insert(order.contract);
+            }
+        }
+        if !inactive_contracts.is_empty() {
+            self.resolve_known_contracts(&inactive_contracts).await;
+        }
+        let mut adopt = Vec::new();
+        for order in open
+            .iter()
+            .filter(|order| order.is_open() && inactive_contracts.contains(&order.contract))
+        {
+            if self.closing_contracts.contains_key(&order.contract) {
+                continue;
+            }
+            let known = self.known_contracts.get(&order.contract).cloned();
+            let Some(symbol) = known
+                .as_ref()
+                .map(|contract| contract.symbol.clone())
+                .filter(|symbol| !symbol.is_empty())
+            else {
+                log::warn!(
+                    "open options order {} on contract {} has no symbol hint",
+                    order.id,
+                    order.contract
+                );
+                continue;
+            };
+            adopt.push((
+                order.contract,
+                symbol,
+                known.as_ref().map_or(0, |contract| contract.expiry_ts),
+            ));
+        }
+        for (contract_id, symbol, expiry_ts) in adopt {
+            self.track_closing_contract(
+                contract_id,
+                symbol,
+                expiry_ts,
+                "open order on inactive contract",
+            );
+        }
+
+        let mut requested = 0usize;
+        for order in open.iter().filter(|order| order.is_open()) {
+            if !still_open.contains(&order.contract) {
+                continue;
+            }
+            if order.cancel_pending || order.state.eq_ignore_ascii_case("pendingcancel") {
+                continue;
+            }
+            let Some(entry) = self.closing_contracts.get(&order.contract) else {
+                continue;
+            };
+            let symbol = entry.symbol.clone();
+            if symbol.is_empty() {
+                continue;
+            }
+            match self.client.cancel(&order.id, &symbol).await {
+                Ok(_) => requested += 1,
+                Err(error) => {
+                    if !is_unknown_order_message(&error.to_string()) {
+                        log::warn!("cancel expiring options order {} failed: {error}", order.id);
+                    }
+                }
+            }
+        }
+        if requested > 0 {
+            log::info!(
+                "options expiry close requested {requested} cancel(s) across {} closing contract(s)",
+                self.closing_contracts.len()
+            );
+        }
+
+        let now = now_ms();
+        let ids: Vec<u64> = self.closing_contracts.keys().copied().collect();
+        for contract_id in ids {
+            if still_open.contains(&contract_id) {
+                if let Some(entry) = self.closing_contracts.get_mut(&contract_id)
+                    && let Some(warning) =
+                        closing_warning_due(entry.expiry_ts, now, entry.last_warn_ms)
+                {
+                    entry.last_warn_ms = now;
+                    match warning {
+                        ClosingWarning::NearExpiry => log::warn!(
+                            "options contract {} (contract={contract_id}) still has open orders within 10s of expiry {}",
+                            entry.symbol,
+                            entry.expiry_ts
+                        ),
+                        ClosingWarning::Overdue => log::warn!(
+                            "options contract {} (contract={contract_id}) expired at {} and still has open orders after {}ms; venue cancel may be stuck",
+                            entry.symbol,
+                            entry.expiry_ts,
+                            now.saturating_sub(entry.since_ms)
+                        ),
+                    }
+                }
+                continue;
+            }
+            if let Some(entry) = self.closing_contracts.remove(&contract_id) {
+                log::info!(
+                    "options expiry close verified: {} (contract={contract_id}, expiry={}) has no open orders after {}ms",
+                    entry.symbol,
+                    entry.expiry_ts,
+                    now.saturating_sub(entry.since_ms)
+                );
+            }
+        }
+    }
+
+    /// Remove chains that are inside the pre-expiry cutoff window even when
+    /// the exchange-info refresh is failing or stale. Retired contracts stay
+    /// in `closing_contracts` until `close_expiring_orders` verifies the
+    /// ledger has no open orders for them.
+    fn enforce_expiry_cutoff(&mut self, now: u64) {
+        let cutoff_end = now.saturating_add(self.config.expiry_cutoff_ms);
+        let expired: BTreeSet<u64> = self
+            .contracts
+            .values()
+            .filter(|state| state.contract.expiry_ts > 0 && state.contract.expiry_ts <= cutoff_end)
+            .map(|state| state.contract.expiry_ts)
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for expiry in &expired {
+            self.active_expiries.remove(expiry);
+        }
+        log::info!(
+            "options expiry cutoff reached for expiries={expired:?}; retiring contracts before settlement"
+        );
+        self.retire_rotated_contracts(&HashSet::new(), &HashSet::new(), &HashSet::new());
+    }
+
+    /// Drop contracts whose expiry left the active set, or that the venue's
+    /// exchange info no longer lists while the expiry itself was fetched
+    /// successfully. A transient omission from a chain response (pricer
+    /// gaps/stale snapshots) must never retire an actively listed contract.
+    fn retire_rotated_contracts(
+        &mut self,
+        _seen: &HashSet<String>,
+        fetched: &HashSet<u64>,
+        listed: &HashSet<String>,
+    ) {
+        let retired: Vec<(String, u64, u64)> = self
             .contracts
             .values()
             .filter(|state| {
                 let expiry = state.contract.expiry_ts;
                 !self.active_expiries.contains(&expiry)
-                    || (fetched.contains(&expiry) && !seen.contains(&state.contract.symbol))
+                    || (fetched.contains(&expiry) && !listed.contains(&state.contract.symbol))
             })
-            .map(|state| state.contract.symbol.clone())
+            .map(|state| {
+                (
+                    state.contract.symbol.clone(),
+                    state.contract.contract_id,
+                    state.contract.expiry_ts,
+                )
+            })
             .collect();
         if retired.is_empty() {
             return;
         }
-        for symbol in &retired {
-            if let Some(state) = self.contracts.remove(symbol) {
-                if let Some(quote) = state.bid {
-                    self.pending_cancels.push(Action::Cancel {
-                        symbol: symbol.clone(),
-                        side: Side::Buy,
-                        order_id: quote.order_id,
-                    });
-                }
-                if let Some(quote) = state.ask {
-                    self.pending_cancels.push(Action::Cancel {
-                        symbol: symbol.clone(),
-                        side: Side::Sell,
-                        order_id: quote.order_id,
-                    });
-                }
-            }
+        let count = retired.len();
+        for (symbol, contract_id, expiry_ts) in retired {
+            self.contracts.remove(&symbol);
+            self.track_closing_contract(contract_id, symbol, expiry_ts, "expiry rotated out");
         }
         log::info!(
-            "options expiry rotation retired {} contracts no longer in the active chains",
-            retired.len()
+            "options expiry rotation retired {count} contracts no longer in the active chains"
         );
     }
 
@@ -580,10 +958,10 @@ impl Engine {
     }
 
     async fn reconcile_all(&mut self) {
-        let Some(symbol) = self.overview_symbol.clone() else {
+        if self.contracts.is_empty() {
             return;
-        };
-        let orders = match self.client.open_orders(&symbol).await {
+        }
+        let orders = match self.client.all_open_orders(&self.config.underlying).await {
             Ok(orders) => orders,
             Err(error) => {
                 log::debug!("unable to reconcile options orders: {error}");
@@ -633,6 +1011,7 @@ impl Engine {
         if !self.config.trading_enabled || self.cycles <= 1 {
             return Vec::new();
         }
+        let now = now_ms();
         let mut states: Vec<&ContractState> = self.contracts.values().collect();
         states.sort_by_key(|state| {
             (
@@ -694,7 +1073,8 @@ impl Engine {
                 }
                 (Some(price), None)
                     if open_orders < self.config.max_open_orders
-                        && projected - price * self.config.multiplier >= buffer =>
+                        && projected - price * self.config.multiplier >= buffer
+                        && !self.place_backoff_active(&contract.symbol, Side::Buy, now) =>
                 {
                     projected -= price * self.config.multiplier;
                     open_orders += 1;
@@ -725,7 +1105,8 @@ impl Engine {
                 }
                 (Some(price), None)
                     if open_orders < self.config.max_open_orders
-                        && projected - contract.stress_im >= buffer =>
+                        && projected - contract.stress_im >= buffer
+                        && !self.place_backoff_active(&contract.symbol, Side::Sell, now) =>
                 {
                     projected -= contract.stress_im;
                     open_orders += 1;
@@ -748,6 +1129,12 @@ impl Engine {
         actions
     }
 
+    fn place_backoff_active(&self, symbol: &str, side: Side, now_ms: u64) -> bool {
+        self.place_backoff
+            .get(&(symbol.to_string(), side))
+            .is_some_and(|backoff| backoff.retry_at_ms > now_ms)
+    }
+
     fn desired_quotes(&self, state: &ContractState) -> (Option<Decimal>, Option<Decimal>) {
         let contract = &state.contract;
         let tick = self.config.tick;
@@ -766,11 +1153,16 @@ impl Engine {
         let buffer = tick * Decimal::from(self.config.cross_buffer_ticks);
         let mut allow_bid = true;
         if contract.best_ask > Decimal::ZERO {
-            let ceiling = contract.best_ask - buffer;
-            if ceiling < tick {
+            if contract.best_ask <= tick {
                 allow_bid = false;
-            } else if bid > ceiling {
-                bid = round_down(ceiling, tick);
+            } else {
+                // Penny options often have a one-tick market. In that case the
+                // only valid post-only bid is one tick (clamp the buffer instead
+                // of disabling the bid side entirely).
+                let ceiling = (contract.best_ask - buffer).max(tick);
+                if bid > ceiling {
+                    bid = round_down(ceiling, tick);
+                }
             }
         }
         if contract.best_bid > Decimal::ZERO {
@@ -806,6 +1198,51 @@ impl Engine {
     fn apply_results(&mut self, results: Vec<ActionResult>) {
         let mut cancels = Vec::new();
         for result in results {
+            if result.kind == ActionKind::Place {
+                match &result.error {
+                    None => {
+                        self.place_backoff
+                            .remove(&(result.symbol.clone(), result.side));
+                    }
+                    Some(error) if !crossing_error(error) => {
+                        let now = now_ms();
+                        let key = (result.symbol.clone(), result.side);
+                        let backoff = self.place_backoff.entry(key).or_insert(PlaceBackoff {
+                            attempts: 0,
+                            retry_at_ms: 0,
+                            last_log_ms: 0,
+                        });
+                        backoff.attempts = backoff.attempts.saturating_add(1);
+                        let shift = backoff.attempts.saturating_sub(1).min(4);
+                        let delay = PLACE_BACKOFF_INITIAL_MS
+                            .saturating_mul(1u64 << shift)
+                            .min(PLACE_BACKOFF_MAX_MS);
+                        backoff.retry_at_ms = now.saturating_add(delay);
+                        let should_log = backoff.attempts == 1
+                            || now.saturating_sub(backoff.last_log_ms)
+                                >= PLACE_FAILURE_LOG_INTERVAL_MS;
+                        if should_log {
+                            backoff.last_log_ms = now;
+                            log::warn!(
+                                "options place failed {} {} (attempt {}, retry in {}ms): {error}",
+                                result.symbol,
+                                result.side.as_str(),
+                                backoff.attempts,
+                                delay
+                            );
+                        } else {
+                            log::debug!(
+                                "options place failed {} {} (attempt {}, retry in {}ms): {error}",
+                                result.symbol,
+                                result.side.as_str(),
+                                backoff.attempts,
+                                delay
+                            );
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
             let Some(state) = self.contracts.get_mut(&result.symbol) else {
                 continue;
             };
@@ -827,12 +1264,6 @@ impl Engine {
                         if crossing_error(&error) {
                             log::debug!(
                                 "options place crossed {} {}; retrying next cycle",
-                                result.symbol,
-                                result.side.as_str()
-                            );
-                        } else {
-                            log::warn!(
-                                "options place failed {} {}: {error}",
                                 result.symbol,
                                 result.side.as_str()
                             );
@@ -890,25 +1321,102 @@ impl Engine {
         self.pending_cancels.extend(cancels);
     }
 
-    async fn sweep_open_orders(&mut self) {
-        let Some(symbol) = self.overview_symbol.clone() else {
-            return;
+    /// Cancel open orders that are not tracked by this engine (left behind by
+    /// a previous process or an interrupted outage) and keep retrying until a
+    /// ledger snapshot has none left. Tracked quotes and contracts already
+    /// being closed before expiry are left to their normal handling.
+    async fn sweep_open_orders(&mut self) -> bool {
+        let orders = match self.client.all_open_orders(&self.config.underlying).await {
+            Ok(orders) => orders,
+            Err(error) => {
+                log::warn!("unable to read open orders for startup sweep: {error}");
+                return false;
+            }
         };
-        log::info!("options startup sweep");
-        match self.client.open_orders(&symbol).await {
-            Ok(orders) => {
-                let total = orders.len();
-                let mut cancelled = 0;
-                for order in orders {
-                    if self.client.cancel(&order.id, &symbol).await.is_ok() {
-                        cancelled += 1;
+        let tracked_ids: HashSet<&str> = self
+            .contracts
+            .values()
+            .flat_map(|state| {
+                [state.bid.as_ref(), state.ask.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|quote| quote.order_id.as_str())
+            })
+            .collect();
+        let untracked: Vec<&OrderView> = orders
+            .iter()
+            .filter(|order| order.is_open())
+            .filter(|order| !tracked_ids.contains(order.id.as_str()))
+            .filter(|order| !self.closing_contracts.contains_key(&order.contract))
+            .collect();
+        if untracked.is_empty() {
+            log::info!("options startup sweep: no untracked open orders");
+            return true;
+        }
+        let contract_ids: HashSet<u64> = untracked.iter().map(|order| order.contract).collect();
+        self.resolve_known_contracts(&contract_ids).await;
+        let actionable: Vec<&&OrderView> = untracked
+            .iter()
+            .filter(|order| {
+                !order.cancel_pending && !order.state.eq_ignore_ascii_case("pendingcancel")
+            })
+            .collect();
+        if actionable.is_empty() {
+            log::info!(
+                "options startup sweep complete: {} untracked order(s) already pending cancel",
+                untracked.len()
+            );
+            return true;
+        }
+
+        let targets: Vec<(String, String)> = actionable
+            .iter()
+            .filter_map(|order| {
+                let symbol = self
+                    .known_contracts
+                    .get(&order.contract)
+                    .map(|contract| contract.symbol.clone())
+                    .filter(|symbol| !symbol.is_empty());
+                if symbol.is_none() {
+                    log::warn!(
+                        "startup sweep cannot resolve symbol for contract {} order {}",
+                        order.contract,
+                        order.id
+                    );
+                }
+                Some((order.id.clone(), symbol?))
+            })
+            .collect();
+        let client = self.client.clone();
+        let results = stream::iter(targets.into_iter().map(move |(order_id, symbol)| {
+            let client = client.clone();
+            async move {
+                let result = client.cancel(&order_id, &symbol).await;
+                (order_id, result)
+            }
+        }))
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
+        let mut requested = 0usize;
+        for (order_id, result) in results {
+            match result {
+                Ok(_) => requested += 1,
+                Err(error) => {
+                    if !is_unknown_order_message(&error.to_string()) {
+                        log::warn!("startup sweep cancel {order_id} failed: {error}");
                     }
                 }
-                log::info!("options startup sweep cancelled {cancelled}/{total} open orders");
             }
-            Err(error) => log::warn!("unable to read open orders for startup sweep: {error}"),
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        log::info!(
+            "options startup sweep: requested {requested} cancel(s) among {} untracked/{} open orders",
+            untracked.len(),
+            orders.len()
+        );
+        // Require one more snapshot so async cancels can mark the stale
+        // orders pending or terminal before new quotes are planned.
+        false
     }
 
     async fn shutdown(&mut self) {
@@ -955,8 +1463,9 @@ impl Engine {
             .count();
         let idle = total.saturating_sub(trading);
         log::info!(
-            "options: expiries={} contracts={total} trading={trading} idle={idle} bids={bids} asks={asks} available={} held={} underlying={} actions={actions}",
+            "options: expiries={} contracts={total} trading={trading} idle={idle} closing={} bids={bids} asks={asks} available={} held={} underlying={} actions={actions}",
             self.active_expiries.len(),
+            self.closing_contracts.len(),
             self.available,
             self.held,
             self.underlying_price
@@ -1127,10 +1636,10 @@ fn safe_price(
         Side::Buy => {
             let mut price = desired;
             if best_ask > Decimal::ZERO {
-                let ceiling = best_ask - buffer;
-                if ceiling < tick {
+                if best_ask <= tick {
                     return None;
                 }
+                let ceiling = (best_ask - buffer).max(tick);
                 if price > ceiling {
                     price = round_down(ceiling, tick);
                 }
@@ -1172,9 +1681,12 @@ fn symbol_matches_underlying(symbol: &str, symbol_underlying: &str, underlying: 
 ///
 /// A chain stays active until its expiry is inside the cutoff window, so the
 /// engine stops quoting shortly before settlement and drops the chain on the
-/// next refresh. `allowlist` (when set) pins the chains; `max_expiries` keeps
-/// only the nearest N. Pending chains are included so they start quoting as
-/// soon as the venue flips their contracts to trading.
+/// next refresh. `allowlist` pins chains while they remain eligible; each
+/// missing or expired placeholder is backfilled with the nearest eligible
+/// chain so a long-running engine rolls to the next settlement date instead of
+/// dying when its pinned chains expire. `max_expiries` keeps only the nearest
+/// N. Pending chains are included so they start quoting as soon as the venue
+/// flips their contracts to trading.
 fn select_expiries(
     symbols: &[OptionSymbol],
     allowlist: &[u64],
@@ -1185,14 +1697,35 @@ fn select_expiries(
 ) -> Vec<u64> {
     let earliest = now_ms.saturating_add(cutoff_ms);
     let latest = now_ms.saturating_add(horizon_ms);
-    let mut expiries: Vec<u64> = symbols
+    let mut eligible: Vec<u64> = symbols
         .iter()
         .map(|symbol| symbol.expiry_date)
         .filter(|expiry| *expiry > earliest && *expiry <= latest)
-        .filter(|expiry| allowlist.is_empty() || allowlist.contains(expiry))
         .collect();
-    expiries.sort_unstable();
-    expiries.dedup();
+    eligible.sort_unstable();
+    eligible.dedup();
+    let mut expiries = if allowlist.is_empty() {
+        eligible
+    } else {
+        let pinned_slots = allowlist.iter().copied().collect::<BTreeSet<_>>().len();
+        let mut selected: Vec<u64> = eligible
+            .iter()
+            .copied()
+            .filter(|expiry| allowlist.contains(expiry))
+            .collect();
+        if selected.len() < pinned_slots {
+            for expiry in &eligible {
+                if selected.len() >= pinned_slots {
+                    break;
+                }
+                if !selected.contains(expiry) {
+                    selected.push(*expiry);
+                }
+            }
+        }
+        selected.sort_unstable();
+        selected
+    };
     if max_expiries > 0 && expiries.len() > max_expiries {
         expiries.truncate(max_expiries);
     }
@@ -1292,6 +1825,7 @@ mod tests {
             strike_price: "600".into(),
             status: status.into(),
             unit: Some(100),
+            contract_id: 1,
         }
     }
 
@@ -1459,6 +1993,41 @@ mod tests {
     }
 
     #[test]
+    fn expired_allowlist_slots_roll_to_the_next_chains() {
+        let symbols = vec![
+            option_symbol("QQQ-261216-600-C", 1_000, "TRADING"),
+            option_symbol("QQQ-261217-600-C", 2_500, "PENDING"),
+            option_symbol("QQQ-261218-600-C", 3_000, "PENDING"),
+            option_symbol("QQQ-261225-600-C", 4_200, "TRADING"),
+        ];
+        // 1_000 is inside the cutoff (excluded); 4_200 remains pinned and its
+        // freed slot rolls to the nearest eligible chain (2_500).
+        assert_eq!(
+            select_expiries(&symbols, &[1_000, 4_200], 1_000, 100_000, 500, 0),
+            vec![2_500, 4_200]
+        );
+        // If every pinned expiry has expired, all slots roll to the nearest
+        // active chains instead of leaving the engine idle.
+        assert_eq!(
+            select_expiries(&symbols, &[500, 1_000], 1_000, 100_000, 500, 0),
+            vec![2_500, 3_000]
+        );
+    }
+
+    #[test]
+    fn active_allowlisted_expiries_keep_their_slots_without_extra_chains() {
+        let symbols = vec![
+            option_symbol("QQQ-261217-600-C", 2_500, "TRADING"),
+            option_symbol("QQQ-261225-600-C", 4_200, "TRADING"),
+            option_symbol("QQQ-261231-600-C", 5_000, "PENDING"),
+        ];
+        assert_eq!(
+            select_expiries(&symbols, &[4_200, 5_000], 1_000, 100_000, 500, 0),
+            vec![4_200, 5_000]
+        );
+    }
+
+    #[test]
     fn symbol_matching_accepts_the_venue_underlying() {
         assert!(symbol_matches_underlying(
             "QQQ-261225-600-C",
@@ -1505,16 +2074,19 @@ mod tests {
     }
 
     #[test]
-    fn rotation_retires_dropped_chains_but_keeps_failed_fetches() {
+    fn expiry_cutoff_retires_chains_before_settlement() {
         let mut engine = engine();
-        engine.active_expiries = BTreeSet::from([3_000]);
-        let mut expired = contract();
-        expired.symbol = "QQQ-261214-600-C".into();
-        expired.expiry_ts = 1_000;
-        let mut kept = contract();
-        kept.symbol = "QQQ-261216-640-C".into();
-        kept.expiry_ts = 3_000;
-        for contract in [expired, kept.clone()] {
+        engine.config.expiry_cutoff_ms = 500;
+        engine.active_expiries = BTreeSet::from([1_500, 2_000]);
+        let mut expiring = contract();
+        expiring.symbol = "QQQ-261216-640-C".into();
+        expiring.contract_id = 11;
+        expiring.expiry_ts = 1_500;
+        let mut next = contract();
+        next.symbol = "QQQ-261225-640-C".into();
+        next.contract_id = 22;
+        next.expiry_ts = 2_000;
+        for contract in [expiring, next] {
             engine.contracts.insert(
                 contract.symbol.clone(),
                 ContractState {
@@ -1525,14 +2097,284 @@ mod tests {
                 },
             );
         }
-        // The 12-16 chain read failed this cycle: keep its existing contract.
-        engine.retire_rotated_contracts(&HashSet::new(), &HashSet::new());
+        engine.enforce_expiry_cutoff(1_000);
+        assert_eq!(engine.active_expiries, BTreeSet::from([2_000]));
+        assert!(!engine.contracts.contains_key("QQQ-261216-640-C"));
+        assert!(engine.contracts.contains_key("QQQ-261225-640-C"));
+        assert!(engine.closing_contracts.contains_key(&11));
+        assert!(!engine.closing_contracts.contains_key(&22));
+    }
+
+    #[tokio::test]
+    async fn expiring_orders_are_cancelled_and_verified_until_closed() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let open = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_open = Arc::clone(&open);
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let Ok(read) = stream.read(&mut buffer).await else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                server_requests.lock().unwrap().push(first_line.clone());
+                let (status, body) = if first_line.starts_with("GET /options/v1/orders") {
+                    if server_open.load(Ordering::SeqCst) {
+                        (
+                            "200 OK",
+                            r#"[{"order":{"id":"777","contract":11,"state":"Open","side":"Buy","price":"1.00","volume":"1","filled_volume":"0","cancel_pending":false}}]"#,
+                        )
+                    } else {
+                        ("200 OK", "[]")
+                    }
+                } else if first_line.starts_with("DELETE /options/v1/orders/777") {
+                    server_open.store(false, Ordering::SeqCst);
+                    ("202 Accepted", "{}")
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut engine = engine();
+        engine.client = OptionsClient::new(&format!("http://{addr}"), 1).unwrap();
+        engine.track_closing_contract(11, "QQQ-261225-640-C".into(), 2_000, "test");
+
+        // First cycle requests cancellation but keeps tracking because the
+        // ledger snapshot still reports the order as open.
+        engine.close_expiring_orders().await;
+        assert!(engine.closing_contracts.contains_key(&11));
+        // Next cycle sees the terminal ledger state and clears the tracker.
+        engine.close_expiring_orders().await;
+        assert!(!engine.closing_contracts.contains_key(&11));
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /options/v1/orders"));
+        assert!(requests[1].starts_with("DELETE /options/v1/orders/777"));
+        assert!(requests[2].starts_with("GET /options/v1/orders"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_sweep_cancels_only_untracked_orders_and_retries_until_clean() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stale_open = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_stale = Arc::clone(&stale_open);
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let Ok(read) = stream.read(&mut buffer).await else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                server_requests.lock().unwrap().push(first_line.clone());
+                let (status, body) = if first_line.starts_with("GET /options/v1/orders") {
+                    if server_stale.load(Ordering::SeqCst) {
+                        (
+                            "200 OK",
+                            r#"[{"order":{"id":"100","contract":1,"state":"Open","side":"Buy","price":"1.00","volume":"1","filled_volume":"0","cancel_pending":false}},{"order":{"id":"777","contract":2,"state":"Open","side":"Sell","price":"2.00","volume":"1","filled_volume":"0","cancel_pending":false}}]"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"[{"order":{"id":"100","contract":1,"state":"Open","side":"Buy","price":"1.00","volume":"1","filled_volume":"0","cancel_pending":false}}]"#,
+                        )
+                    }
+                } else if first_line.starts_with("DELETE /options/v1/orders/777") {
+                    server_stale.store(false, Ordering::SeqCst);
+                    ("202 Accepted", "{}")
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut engine = engine();
+        engine.client = OptionsClient::new(&format!("http://{addr}"), 1).unwrap();
+        engine.overview_symbol = Some("QQQ-261225-640-C".into());
+        engine.known_contracts.insert(
+            2,
+            KnownContract {
+                symbol: "QQQ-261225-660-C".into(),
+                expiry_ts: 1_798_156_800_000,
+            },
+        );
+        let mut tracked = contract();
+        tracked.contract_id = 1;
+        engine.contracts.insert(
+            tracked.symbol.clone(),
+            ContractState {
+                contract: tracked,
+                bid: Some(QuoteState {
+                    order_id: "100".into(),
+                    price: dec!(1),
+                }),
+                ask: None,
+                position: dec!(0),
+            },
+        );
+
+        assert!(!engine.sweep_open_orders().await);
+        assert!(engine.sweep_open_orders().await);
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /options/v1/orders"));
+        assert!(requests[1].starts_with("DELETE /options/v1/orders/777"));
+        assert!(requests[2].starts_with("GET /options/v1/orders"));
+        server.abort();
+    }
+
+    #[test]
+    fn rotation_retires_dropped_chains_but_keeps_failed_fetches() {
+        let mut engine = engine();
+        engine.active_expiries = BTreeSet::from([3_000]);
+        let mut expired = contract();
+        expired.symbol = "QQQ-261214-600-C".into();
+        expired.contract_id = 11;
+        expired.expiry_ts = 1_000;
+        let mut kept = contract();
+        kept.symbol = "QQQ-261216-640-C".into();
+        kept.contract_id = 22;
+        kept.expiry_ts = 3_000;
+        for contract in [expired.clone(), kept.clone()] {
+            engine.contracts.insert(
+                contract.symbol.clone(),
+                ContractState {
+                    contract,
+                    bid: None,
+                    ask: None,
+                    position: dec!(0),
+                },
+            );
+        }
+        let kept_symbols = HashSet::from([kept.symbol.clone()]);
+        // The 12-16 expiry is no longer active: retire it even without a fetch.
+        engine.retire_rotated_contracts(&HashSet::new(), &HashSet::new(), &kept_symbols);
         assert!(!engine.contracts.contains_key("QQQ-261214-600-C"));
         assert!(engine.contracts.contains_key("QQQ-261216-640-C"));
+        assert!(engine.closing_contracts.contains_key(&11));
+        assert!(!engine.closing_contracts.contains_key(&22));
 
-        // Once the read succeeds without the contract, it is delisted.
-        engine.retire_rotated_contracts(&HashSet::new(), &HashSet::from([3_000]));
+        // A transient chain omission while the contract is still listed by
+        // exchange info must keep the active contract.
+        engine.retire_rotated_contracts(&HashSet::new(), &HashSet::from([3_000]), &kept_symbols);
+        assert!(engine.contracts.contains_key("QQQ-261216-640-C"));
+        assert!(!engine.closing_contracts.contains_key(&22));
+
+        // Once exchange info no longer lists the contract, retire it.
+        engine.retire_rotated_contracts(&HashSet::new(), &HashSet::from([3_000]), &HashSet::new());
         assert!(engine.contracts.is_empty());
+        assert!(engine.closing_contracts.contains_key(&22));
+    }
+
+    #[test]
+    fn penny_options_keep_a_post_only_bid() {
+        let engine = engine();
+        let mut penny = contract();
+        penny.mark = dec!(0.015);
+        penny.best_bid = dec!(0.01);
+        penny.best_ask = dec!(0.02);
+        let state = ContractState {
+            contract: penny,
+            bid: None,
+            ask: None,
+            position: dec!(-1),
+        };
+        let (bid, _) = engine.desired_quotes(&state);
+        assert_eq!(bid, Some(dec!(0.01)));
+        assert_eq!(
+            safe_price(Side::Buy, dec!(0.03), dec!(0.01), dec!(0.02), dec!(0.01), 3),
+            Some(dec!(0.01))
+        );
+    }
+
+    #[test]
+    fn failed_placements_back_off_instead_of_retrying_every_cycle() {
+        let mut engine = engine();
+        engine.cycles = 2;
+        engine.available = dec!(10_000_000);
+        let mut cheap = contract();
+        cheap.symbol = "QQQ-261217-685-P".into();
+        cheap.mark = dec!(0.015);
+        cheap.best_bid = dec!(0.01);
+        cheap.best_ask = dec!(0.02);
+        engine.contracts.insert(
+            cheap.symbol.clone(),
+            ContractState {
+                contract: cheap.clone(),
+                bid: None,
+                ask: None,
+                position: dec!(-1),
+            },
+        );
+        engine.apply_results(vec![ActionResult {
+            symbol: cheap.symbol.clone(),
+            side: Side::Sell,
+            kind: ActionKind::Place,
+            order_id: None,
+            price: Some(dec!(0.04)),
+            error: Some("options API error (400): options rejected: stale_risk".into()),
+            not_trading: false,
+        }]);
+        let actions = engine.plan_actions();
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::Place {
+                side: Side::Sell,
+                ..
+            }
+        )));
+        let backoff = engine
+            .place_backoff
+            .get(&(cheap.symbol, Side::Sell))
+            .expect("sell backoff recorded");
+        assert_eq!(backoff.attempts, 1);
+        assert!(backoff.retry_at_ms > now_ms());
     }
 
     #[test]
@@ -1551,6 +2393,86 @@ mod tests {
             },
         );
         assert!(engine.plan_actions().is_empty());
+    }
+
+    #[test]
+    fn closing_warning_is_throttled_near_and_after_expiry() {
+        assert_eq!(closing_warning_due(0, 50_000, 0), None);
+        assert_eq!(closing_warning_due(100_000, 50_000, 0), None);
+        assert_eq!(
+            closing_warning_due(100_000, 95_000, 0),
+            Some(ClosingWarning::NearExpiry)
+        );
+        assert_eq!(closing_warning_due(100_000, 95_000, 94_000), None);
+        assert_eq!(
+            closing_warning_due(100_000, 99_000, 88_000),
+            Some(ClosingWarning::NearExpiry)
+        );
+        assert_eq!(
+            closing_warning_due(100_000, 120_000, 0),
+            Some(ClosingWarning::Overdue)
+        );
+        assert_eq!(closing_warning_due(100_000, 120_000, 119_000), None);
+        assert_eq!(
+            closing_warning_due(100_000, 420_000, 119_000),
+            Some(ClosingWarning::Overdue)
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_contract_catalog_resolution_repairs_closing_metadata() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let Ok(read) = stream.read(&mut buffer).await else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let body = if request.starts_with("GET /options/v1/contracts") {
+                    r#"[{"symbol":"QQQ-261216-680-P","contractId":685209127,"expiryTs":1797454800000}]"#
+                } else {
+                    "{}"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut engine = engine();
+        engine.client = OptionsClient::new(&format!("http://{addr}"), 3).unwrap();
+        engine.closing_contracts.insert(
+            685209127,
+            ClosingContract {
+                symbol: "QQQ-261217-635-P".into(),
+                expiry_ts: 0,
+                since_ms: 0,
+                last_warn_ms: 0,
+            },
+        );
+        engine
+            .resolve_known_contracts(&HashSet::from([685209127]))
+            .await;
+        let closing = engine.closing_contracts.get(&685209127).unwrap();
+        assert_eq!(closing.symbol, "QQQ-261216-680-P");
+        assert_eq!(closing.expiry_ts, 1_797_454_800_000);
+        assert_eq!(
+            engine.known_contracts.get(&685209127).unwrap().symbol,
+            "QQQ-261216-680-P"
+        );
+        server.abort();
     }
 
     #[test]

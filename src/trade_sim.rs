@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
 
 use crate::{
-    options::model::ExchangeInfo,
+    options::model::{ExchangeInfo, OptionSymbol},
     recovery::{RecoveryBackoff, RecoveryGate},
     venue_write_lock::{VenueWriteLock, default_venue_lock_path},
 };
@@ -75,6 +75,7 @@ struct SimConfig {
     options_leverage: u32,
     options_fund_usd: Decimal,
     options_min_collateral: Decimal,
+    options_expiry_cutoff_ms: u64,
     funding_wait_ms: u64,
     max_option_attempts: usize,
     max_cycles: u64,
@@ -106,6 +107,9 @@ impl SimConfig {
             options_leverage: parse_env("SIM_OPTIONS_LEVERAGE", "5")?,
             options_fund_usd: parse_env("SIM_OPTIONS_FUND_USD", "100000")?,
             options_min_collateral: parse_env("SIM_OPTIONS_MIN_COLLATERAL", "10000")?,
+            options_expiry_cutoff_ms: parse_env::<u64>("SIM_OPTIONS_EXPIRY_CUTOFF_SECS", "300")?
+                .checked_mul(1000)
+                .context("SIM_OPTIONS_EXPIRY_CUTOFF_SECS is too large")?,
             funding_wait_ms: parse_env("SIM_FUND_WAIT_MS", "15000")?,
             max_option_attempts: parse_env("SIM_MAX_OPTION_ATTEMPTS", "16")?,
             max_cycles: parse_env("SIM_MAX_CYCLES", "0")?,
@@ -220,7 +224,6 @@ struct BookQuote {
     ask_volume: Decimal,
     price_tick: Decimal,
     qty_step: Decimal,
-    symbol_id: u64,
     quote_asset: String,
 }
 
@@ -309,8 +312,6 @@ struct SymbolState {
 #[derive(Deserialize)]
 struct SymbolConfigState {
     #[serde(default)]
-    symbol_id: u64,
-    #[serde(default)]
     price_tick: String,
     #[serde(default)]
     base_lot: String,
@@ -394,7 +395,6 @@ fn parse_state_quote(state: &StateView) -> Option<BookQuote> {
         ask_volume,
         price_tick,
         qty_step,
-        symbol_id: config.symbol_id,
         quote_asset,
     })
 }
@@ -457,9 +457,6 @@ fn plan_position_trade(
     allow_short: bool,
     take_full_level: bool,
 ) -> Option<TradePlan> {
-    if quote.best_bid <= Decimal::ZERO || quote.best_ask <= Decimal::ZERO {
-        return None;
-    }
     let (side, price, level_volume, desired, reduce_only) = if position > Decimal::ZERO {
         (
             Side::Sell,
@@ -501,6 +498,12 @@ fn plan_position_trade(
     })
 }
 
+/// A flat options position may only be opened when a bid exists to exit it;
+/// otherwise an IOC sell has no counterparty and the long accumulates.
+fn option_open_has_exit_bid(position: Decimal, quote: &BookQuote) -> bool {
+    position > Decimal::ZERO || quote.best_bid > Decimal::ZERO
+}
+
 fn fmt_decimal(value: Decimal) -> String {
     value.normalize().to_string()
 }
@@ -529,6 +532,52 @@ fn symbol_matches_underlying(symbol: &str, symbol_underlying: &str, underlying: 
     symbol.starts_with(&prefix)
         || symbol_underlying.eq_ignore_ascii_case(underlying)
         || symbol_underlying.eq_ignore_ascii_case(&format!("{underlying}USD"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SimOptionContract {
+    symbol: String,
+    /// Options-ledger contract id (exchangeInfo `contractId`), required to
+    /// match `/options/v1/positions` rows to the contract symbol.
+    contract_id: u64,
+}
+
+/// Discover the simulator's tradable option contracts. Near-expiry,
+/// non-trading and unidentifiable contracts are dropped before they can
+/// stall the bot; a pinned allowlist is honored while any pinned contract is
+/// tradable, then the simulator rolls to the active trading set instead of
+/// going idle.
+fn select_option_contracts(
+    symbols: Vec<OptionSymbol>,
+    underlying: &str,
+    pinned: &[String],
+    now_ms: u64,
+    cutoff_ms: u64,
+) -> Vec<SimOptionContract> {
+    let earliest = now_ms.saturating_add(cutoff_ms);
+    let mut active: Vec<SimOptionContract> = symbols
+        .into_iter()
+        .filter(|symbol| symbol_matches_underlying(&symbol.symbol, &symbol.underlying, underlying))
+        .filter(|symbol| symbol.status.eq_ignore_ascii_case("trading"))
+        .filter(|symbol| symbol.expiry_date > earliest)
+        .filter(|symbol| symbol.contract_id > 0)
+        .map(|symbol| SimOptionContract {
+            symbol: symbol.symbol,
+            contract_id: symbol.contract_id,
+        })
+        .collect();
+    active.sort_by(|left, right| left.symbol.cmp(&right.symbol));
+    active.dedup_by(|left, right| left.symbol == right.symbol);
+    if pinned.is_empty() {
+        return active;
+    }
+    let allowed: HashSet<&str> = pinned.iter().map(String::as_str).collect();
+    let matched: Vec<SimOptionContract> = active
+        .iter()
+        .filter(|contract| allowed.contains(contract.symbol.as_str()))
+        .cloned()
+        .collect();
+    if matched.is_empty() { active } else { matched }
 }
 
 fn json_decimal(value: &Value) -> Decimal {
@@ -1052,7 +1101,7 @@ struct Simulator {
     seq: u64,
     spot_next: Side,
     perp_next: Side,
-    options_contracts: Vec<String>,
+    options_contracts: Vec<SimOptionContract>,
     options_cursor: usize,
     options_quote_asset: String,
     last_fund_check: Instant,
@@ -1232,7 +1281,7 @@ impl Simulator {
             info!(
                 "trade simulator options: {} trading contracts (first={:?})",
                 self.options_contracts.len(),
-                self.options_contracts.first()
+                self.options_contracts.first().map(|c| &c.symbol)
             );
         }
         self.recover_stale_orders().await;
@@ -1248,36 +1297,35 @@ impl Simulator {
                 return;
             }
         };
-        let mut symbols: Vec<String> = info
-            .option_symbols
-            .into_iter()
-            .filter(|symbol| {
-                symbol_matches_underlying(
-                    &symbol.symbol,
-                    &symbol.underlying,
-                    &self.config.options_underlying,
-                )
-            })
-            .filter(|symbol| symbol.status.eq_ignore_ascii_case("trading"))
-            .map(|symbol| symbol.symbol)
-            .collect();
-        if !self.config.options_contracts.is_empty() {
-            let allowed: HashSet<&str> = self
-                .config
+        let symbols = select_option_contracts(
+            info.option_symbols,
+            &self.config.options_underlying,
+            &self.config.options_contracts,
+            now_ms(),
+            self.config.options_expiry_cutoff_ms,
+        );
+        if symbols != self.options_contracts {
+            let previous: HashSet<&str> = self
                 .options_contracts
                 .iter()
-                .map(String::as_str)
+                .map(|contract| contract.symbol.as_str())
                 .collect();
-            symbols.retain(|symbol| allowed.contains(symbol.as_str()));
-        }
-        symbols.sort();
-        symbols.dedup();
-        if symbols != self.options_contracts {
-            let previous: HashSet<&str> =
-                self.options_contracts.iter().map(String::as_str).collect();
-            let next: HashSet<&str> = symbols.iter().map(String::as_str).collect();
+            let next: HashSet<&str> = symbols
+                .iter()
+                .map(|contract| contract.symbol.as_str())
+                .collect();
             let added = next.difference(&previous).count();
             let dropped = previous.difference(&next).count();
+            if !self.config.options_contracts.is_empty()
+                && symbols
+                    .iter()
+                    .any(|contract| !self.config.options_contracts.contains(&contract.symbol))
+            {
+                info!(
+                    "trade simulator options pinned contracts unavailable; rotating to {} active trading contracts",
+                    symbols.len()
+                );
+            }
             info!(
                 "trade simulator options contracts: active={} added={added} dropped={dropped}",
                 symbols.len()
@@ -1295,8 +1343,9 @@ impl Simulator {
         let Some(first) = self.options_contracts.first().cloned() else {
             return Ok(());
         };
+        let symbol = first.symbol;
         let config = self.config.clone();
-        let available = self.bff.options_available(config.user_id, &first).await?;
+        let available = self.bff.options_available(config.user_id, &symbol).await?;
         if available >= config.options_min_collateral {
             return Ok(());
         }
@@ -1307,7 +1356,7 @@ impl Simulator {
             );
             return Ok(());
         }
-        let state = self.bff.state(&first, 1, config.user_id).await?;
+        let state = self.bff.state(&symbol, 1, config.user_id).await?;
         let quote_asset = parse_state_quote(&state)
             .map(|quote| quote.quote_asset)
             .unwrap_or_else(|| self.options_quote_asset.clone());
@@ -1332,14 +1381,14 @@ impl Simulator {
         );
         let transfer_id = format!("trade-sim-fund-{}", now_ms());
         self.bff
-            .transfer_spot_to_options(config.user_id, &first, amount, &transfer_id)
+            .transfer_spot_to_options(config.user_id, &symbol, amount, &transfer_id)
             .await
             .with_context(|| "spot->options funding transfer")?;
         let target = available + amount - Decimal::new(1, 2);
         let deadline = Instant::now() + Duration::from_millis(config.funding_wait_ms);
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            match self.bff.options_available(config.user_id, &first).await {
+            match self.bff.options_available(config.user_id, &symbol).await {
                 Ok(now) if now >= target || now >= config.options_min_collateral => {
                     info!("options collateral now available={now}");
                     return Ok(());
@@ -1690,8 +1739,8 @@ impl Simulator {
         let attempts = self.config.max_option_attempts.min(len);
         for _ in 0..attempts {
             let index = self.options_cursor % len;
-            let symbol = self.options_contracts[index].clone();
-            match self.try_trade_option(&symbol).await {
+            let contract = self.options_contracts[index].clone();
+            match self.try_trade_option(&contract).await {
                 OptionOutcome::Placed { close } => {
                     self.asset_success(Asset::Options);
                     self.options_cursor = if close { (index + 1) % len } else { index };
@@ -1709,8 +1758,9 @@ impl Simulator {
         );
     }
 
-    async fn try_trade_option(&mut self, symbol: &str) -> OptionOutcome {
+    async fn try_trade_option(&mut self, contract: &SimOptionContract) -> OptionOutcome {
         let config = self.config.clone();
+        let symbol = contract.symbol.as_str();
         let state = match self
             .bff
             .state(symbol, config.book_depth, config.user_id)
@@ -1729,7 +1779,7 @@ impl Simulator {
         self.options_quote_asset = quote.quote_asset.clone();
         let position = match self
             .bff
-            .options_position(config.user_id, symbol, quote.symbol_id)
+            .options_position(config.user_id, symbol, contract.contract_id)
             .await
         {
             Ok(position) => position,
@@ -1739,6 +1789,10 @@ impl Simulator {
                 return OptionOutcome::Skip;
             }
         };
+        if !option_open_has_exit_bid(position, &quote) {
+            debug!("options {symbol}: no bid available to exit a new long; skipping");
+            return OptionOutcome::Skip;
+        }
         let Some(plan) = plan_position_trade(
             &quote,
             position,
@@ -1923,7 +1977,6 @@ mod tests {
             ask_volume: dec!(5),
             price_tick: dec!(0.01),
             qty_step: dec!(0.1),
-            symbol_id: 7,
             quote_asset: "USD".into(),
         }
     }
@@ -1970,12 +2023,52 @@ mod tests {
 
     #[test]
     fn plans_skip_when_the_required_book_side_is_empty() {
-        let mut quote = quote();
-        quote.best_bid = dec!(0);
-        assert!(plan_spot_maker(Side::Sell, &quote, dec!(1)).is_none());
+        let mut bid_missing = quote();
+        bid_missing.best_bid = dec!(0);
+        assert!(plan_spot_maker(Side::Sell, &bid_missing, dec!(1)).is_none());
+        // A flat buy only needs the ask; closing a long still needs the bid.
         assert!(
-            plan_position_trade(&quote, Decimal::ZERO, Side::Buy, dec!(1), true, false).is_none()
+            plan_position_trade(&bid_missing, Decimal::ZERO, Side::Buy, dec!(1), true, false)
+                .is_some()
         );
+        assert!(
+            plan_position_trade(&bid_missing, dec!(1), Side::Buy, dec!(1), true, false).is_none()
+        );
+        assert!(
+            plan_position_trade(&bid_missing, dec!(-1), Side::Buy, dec!(1), true, false).is_some()
+        );
+
+        let mut ask_missing = quote();
+        ask_missing.best_ask = dec!(0);
+        assert!(
+            plan_position_trade(&ask_missing, dec!(1), Side::Buy, dec!(1), true, false).is_some()
+        );
+        assert!(
+            plan_position_trade(&ask_missing, Decimal::ZERO, Side::Buy, dec!(1), true, false)
+                .is_none()
+        );
+        assert!(
+            plan_position_trade(
+                &ask_missing,
+                Decimal::ZERO,
+                Side::Sell,
+                dec!(1),
+                true,
+                false
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn option_open_requires_a_bid_to_exit() {
+        let mut quote = quote();
+        quote.best_bid = dec!(0.01);
+        assert!(option_open_has_exit_bid(dec!(0), &quote));
+        assert!(option_open_has_exit_bid(dec!(1), &quote));
+        quote.best_bid = dec!(0);
+        assert!(!option_open_has_exit_bid(dec!(0), &quote));
+        assert!(option_open_has_exit_bid(dec!(1), &quote));
     }
 
     #[test]
@@ -2028,6 +2121,79 @@ mod tests {
         );
         assert!(parse_assets("bonds").is_err());
         assert!(parse_assets(" ").is_err());
+    }
+
+    #[test]
+    fn simulator_option_discovery_skips_near_expiry_and_rotates_pins() {
+        let symbol = |name: &str, expiry: u64, status: &str, underlying: &str, contract_id: u64| {
+            OptionSymbol {
+                symbol: name.into(),
+                underlying: underlying.into(),
+                expiry_date: expiry,
+                side: "CALL".into(),
+                strike_price: "640".into(),
+                status: status.into(),
+                unit: Some(100),
+                contract_id,
+            }
+        };
+        let symbols = vec![
+            symbol("QQQ-261216-640-C", 10_500, "TRADING", "QQQUSD", 216),
+            symbol("QQQ-261217-640-C", 12_000, "TRADING", "QQQUSD", 217),
+            symbol("QQQ-261225-640-C", 20_000, "TRADING", "QQQUSD", 225),
+            symbol("QQQ-261218-640-C", 15_000, "PENDING", "QQQUSD", 218),
+            symbol("SPY-261225-640-C", 20_000, "TRADING", "SPYUSD", 999),
+            symbol("QQQ-261225-650-C", 20_000, "TRADING", "QQQUSD", 0),
+        ];
+        let discovered = |name: &str, contract_id: u64| SimOptionContract {
+            symbol: name.into(),
+            contract_id,
+        };
+        assert_eq!(
+            select_option_contracts(symbols.clone(), "QQQ", &[], 10_000, 1_000),
+            vec![
+                discovered("QQQ-261217-640-C", 217),
+                discovered("QQQ-261225-640-C", 225)
+            ]
+        );
+        // Pinned contract enters the pre-expiry cutoff: fall back to all
+        // active trading chains rather than stalling the simulator.
+        assert_eq!(
+            select_option_contracts(
+                symbols.clone(),
+                "QQQ",
+                &["QQQ-261216-640-C".to_string()],
+                10_000,
+                1_000
+            ),
+            vec![
+                discovered("QQQ-261217-640-C", 217),
+                discovered("QQQ-261225-640-C", 225)
+            ]
+        );
+        // A still-active pin is honored and narrows the set.
+        assert_eq!(
+            select_option_contracts(
+                symbols.clone(),
+                "QQQ",
+                &["QQQ-261225-640-C".to_string()],
+                10_000,
+                1_000
+            ),
+            vec![discovered("QQQ-261225-640-C", 225)]
+        );
+        // Once the pinned expiry enters the cutoff, the simulator rolls to
+        // the next trading chain with the correct ledger contract id.
+        assert_eq!(
+            select_option_contracts(
+                symbols,
+                "QQQ",
+                &["QQQ-261217-640-C".to_string()],
+                12_000,
+                1_000
+            ),
+            vec![discovered("QQQ-261225-640-C", 225)]
+        );
     }
 
     #[test]

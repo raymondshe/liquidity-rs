@@ -18,6 +18,17 @@ pub struct OptionSymbol {
     pub status: String,
     #[serde(default)]
     pub unit: Option<u64>,
+    #[serde(default)]
+    pub contract_id: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionContractSummary {
+    pub symbol: String,
+    pub contract_id: u64,
+    #[serde(default)]
+    pub expiry_ts: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -86,6 +97,8 @@ pub struct OrderView {
     pub volume: String,
     #[serde(default)]
     pub filled_volume: String,
+    #[serde(default)]
+    pub cancel_pending: bool,
     #[serde(default)]
     pub engine_sequence: Option<u64>,
 }
@@ -167,7 +180,7 @@ pub struct CancelView {
     pub order: Option<OrderView>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
     Buy,
     Sell,
