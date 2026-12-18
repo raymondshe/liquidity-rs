@@ -1109,6 +1109,7 @@ struct Simulator {
     last_order_sweep: Instant,
     spot_write_lock: Option<PathBuf>,
     perp_write_lock: Option<PathBuf>,
+    option_cooldowns: HashMap<String, Instant>,
     stats: Stats,
     cycle: u64,
 }
@@ -1141,6 +1142,7 @@ impl Simulator {
             last_order_sweep: Instant::now(),
             spot_write_lock,
             perp_write_lock,
+            option_cooldowns: HashMap::new(),
             stats: Stats::default(),
             cycle: 0,
         }
@@ -1331,6 +1333,13 @@ impl Simulator {
                 symbols.len()
             );
             self.options_contracts = symbols;
+            let active: HashSet<&str> = self
+                .options_contracts
+                .iter()
+                .map(|contract| contract.symbol.as_str())
+                .collect();
+            self.option_cooldowns
+                .retain(|symbol, _| active.contains(symbol.as_str()));
             if self.options_contracts.is_empty() {
                 self.options_cursor = 0;
             } else {
@@ -1709,13 +1718,20 @@ impl Simulator {
             )
             .await;
         let outcome = self.record_outcome("perp", &config.perp_target, &quote, &plan, result);
-        if outcome {
-            self.asset_success(Asset::Perp);
-        } else {
-            self.asset_failure(Asset::Perp);
-        }
-        if outcome && !plan.reduce_only {
-            self.perp_next = self.perp_next.opposite();
+        match outcome {
+            TradeOutcome::Filled => {
+                self.asset_success(Asset::Perp);
+                if !plan.reduce_only {
+                    self.perp_next = self.perp_next.opposite();
+                }
+            }
+            TradeOutcome::Unfilled => {
+                // An unfilled IOC means the BBO moved before the order landed;
+                // the venue is healthy, so do not treat it as an outage or
+                // trigger recovery backoff.
+                self.asset_success(Asset::Perp);
+            }
+            TradeOutcome::Failed => self.asset_failure(Asset::Perp),
         }
     }
 
@@ -1740,6 +1756,14 @@ impl Simulator {
         for _ in 0..attempts {
             let index = self.options_cursor % len;
             let contract = self.options_contracts[index].clone();
+            if self
+                .option_cooldowns
+                .get(&contract.symbol)
+                .is_some_and(|until| *until > Instant::now())
+            {
+                self.options_cursor = (index + 1) % len;
+                continue;
+            }
             match self.try_trade_option(&contract).await {
                 OptionOutcome::Placed { close } => {
                     self.asset_success(Asset::Options);
@@ -1827,13 +1851,24 @@ impl Simulator {
             .bff
             .place_option(&config, symbol, &plan, client_order_id)
             .await;
-        if self.record_outcome("options", symbol, &quote, &plan, result) {
-            OptionOutcome::Placed {
+        if let Err(error) = &result
+            && is_contract_not_trading_error(&error.to_string())
+        {
+            self.option_cooldowns
+                .insert(symbol.to_string(), Instant::now() + Duration::from_secs(30));
+            self.stats.skipped += 1;
+            debug!("options {symbol}: contract_not_trading; cooling down for 30s");
+            return OptionOutcome::Skip;
+        }
+        match self.record_outcome("options", symbol, &quote, &plan, result) {
+            TradeOutcome::Filled => OptionOutcome::Placed {
                 close: plan.side == Side::Sell,
+            },
+            TradeOutcome::Unfilled => OptionOutcome::Skip,
+            TradeOutcome::Failed => {
+                self.asset_failure(Asset::Options);
+                OptionOutcome::Skip
             }
-        } else {
-            self.asset_failure(Asset::Options);
-            OptionOutcome::Skip
         }
     }
 
@@ -1844,14 +1879,21 @@ impl Simulator {
         quote: &BookQuote,
         plan: &TradePlan,
         result: Result<String>,
-    ) -> bool {
+    ) -> TradeOutcome {
         match result {
             Ok(state) => {
                 let normalized = normalized_state(&state);
-                if matches!(
-                    normalized.as_str(),
-                    "rejected" | "cancelled" | "canceled" | "expired" | "unknown"
-                ) {
+                if is_ioc_unfilled_state(&normalized) {
+                    self.stats.skipped += 1;
+                    debug!(
+                        "trade sim {asset} {symbol} {} {} @ {} unfilled IOC: {state}",
+                        plan.side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                    return TradeOutcome::Unfilled;
+                }
+                if matches!(normalized.as_str(), "rejected" | "unknown") {
                     self.stats.errors += 1;
                     warn!(
                         "trade sim {asset} {symbol} {} {} @ {} not filled: {state}",
@@ -1859,7 +1901,7 @@ impl Simulator {
                         fmt_decimal(plan.quantity),
                         fmt_decimal(plan.price)
                     );
-                    return false;
+                    return TradeOutcome::Failed;
                 }
                 if is_filled_state(&state) {
                     self.stats.filled += 1;
@@ -1875,7 +1917,7 @@ impl Simulator {
                     fmt_decimal(quote.best_bid),
                     fmt_decimal(quote.best_ask)
                 );
-                true
+                TradeOutcome::Filled
             }
             Err(error) => {
                 self.stats.errors += 1;
@@ -1885,7 +1927,7 @@ impl Simulator {
                     fmt_decimal(plan.quantity),
                     fmt_decimal(plan.price)
                 );
-                false
+                TradeOutcome::Failed
             }
         }
     }
@@ -1949,6 +1991,23 @@ async fn shutdown_signal() {
 enum OptionOutcome {
     Placed { close: bool },
     Skip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TradeOutcome {
+    Filled,
+    Unfilled,
+    Failed,
+}
+
+fn is_ioc_unfilled_state(normalized_state: &str) -> bool {
+    matches!(normalized_state, "cancelled" | "canceled" | "expired")
+}
+
+fn is_contract_not_trading_error(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("contract_not_trading")
 }
 
 fn now_ms() -> u64 {
@@ -2069,6 +2128,19 @@ mod tests {
         quote.best_bid = dec!(0);
         assert!(!option_open_has_exit_bid(dec!(0), &quote));
         assert!(option_open_has_exit_bid(dec!(1), &quote));
+    }
+
+    #[test]
+    fn ioc_cancellations_are_unfilled_not_failures() {
+        assert!(is_ioc_unfilled_state("cancelled"));
+        assert!(is_ioc_unfilled_state("canceled"));
+        assert!(is_ioc_unfilled_state("expired"));
+        assert!(!is_ioc_unfilled_state("rejected"));
+        assert!(!is_ioc_unfilled_state("filled"));
+        assert!(is_contract_not_trading_error(
+            "BFF error (400 Bad Request): options rejected: contract_not_trading (options_contract_not_trading)"
+        ));
+        assert!(!is_contract_not_trading_error("BFF error: stale_risk"));
     }
 
     #[test]

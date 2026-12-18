@@ -237,6 +237,10 @@ fn is_pending_amend_reason(reason: &str) -> bool {
         || reason.contains("amend is pending")
 }
 
+fn is_inflight_timeout_reason(reason: &str) -> bool {
+    normalized_reason(reason).contains("inflight_timeout")
+}
+
 fn amend_cooldown_delay(attempts: u32, initial: Duration, max: Duration) -> Duration {
     let shift = attempts.saturating_sub(1).min(3);
     initial.saturating_mul(1u32 << shift).min(max)
@@ -591,7 +595,7 @@ nautilus_strategy!(SpotMarketMaker, {
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
         let reason = event.reason.as_str();
-        if is_pending_amend_reason(reason) {
+        if is_pending_amend_reason(reason) || is_inflight_timeout_reason(reason) {
             // A venue-side pending amend can outlive the client's own request
             // state. Back off per order instead of hammering the BFF every
             // requote with immediate `pending cancel or amend` rejections.
@@ -603,6 +607,11 @@ nautilus_strategy!(SpotMarketMaker, {
             let base = Duration::from_millis(self.config.recovery_initial_ms.max(250));
             let max = Duration::from_millis(self.config.recovery_max_ms.max(250));
             let delay = amend_cooldown_delay(attempts, base, max);
+            log::debug!(
+                "backing off order {} after modify rejection ({reason}) for {}ms",
+                event.client_order_id,
+                delay.as_millis()
+            );
             self.amend_cooldowns.insert(
                 event.client_order_id,
                 AmendCooldown {
@@ -778,6 +787,7 @@ mod tests {
         ));
         assert!(is_pending_amend_reason("amend_pending"));
         assert!(!is_pending_amend_reason("amend_would_cross"));
+        assert!(is_inflight_timeout_reason("INFLIGHT_TIMEOUT"));
         assert!(is_vanished_order_reason("order 42 is already terminal"));
         assert!(is_vanished_order_reason("order_terminal"));
         assert!(is_vanished_order_reason("no perp order for sequence 61532"));

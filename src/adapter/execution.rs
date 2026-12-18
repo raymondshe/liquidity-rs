@@ -875,24 +875,47 @@ impl ExecutionClient for DemoExecutionClient {
         }
 
         let mut duplicate_venue_order_id = None;
-        let (token, latest_venue_order_id) = {
+        let (token, latest_venue_order_id, tracked) = {
             let mut state = self.state.lock().expect("execution state poisoned");
             state.next_amend_token = state.next_amend_token.wrapping_add(1).max(1);
             let token = state.next_amend_token;
-            let Some(context) = state.orders.get_mut(&cmd.client_order_id) else {
-                return Ok(());
-            };
-            let latest = context.venue_order_id.unwrap_or(venue_order_id);
-            if context.pending_amend {
-                duplicate_venue_order_id = Some(latest);
-                (token, latest)
+            if let Some(context) = state.orders.get_mut(&cmd.client_order_id) {
+                let latest = context.venue_order_id.unwrap_or(venue_order_id);
+                if context.pending_amend {
+                    duplicate_venue_order_id = Some(latest);
+                } else {
+                    context.pending_amend = true;
+                    context.amend_token = token;
+                    context.amend_intent_id = None;
+                }
+                (token, latest, true)
             } else {
-                context.pending_amend = true;
-                context.amend_token = token;
-                context.amend_intent_id = None;
-                (token, latest)
+                (token, venue_order_id, false)
             }
         };
+        if !tracked {
+            // The venue/adapter context is already gone (terminal or
+            // superseded). Returning Ok silently leaves Nautilus in
+            // PendingUpdate until the inflight timeout repeatedly re-sends the
+            // modify. Close the stale local order instead.
+            log::warn!(
+                "modify for untracked order {} rejected locally; closing stale order",
+                cmd.client_order_id
+            );
+            let ts_event = get_atomic_clock_realtime().get_time_ns();
+            if !order.is_closed() {
+                self.emitter.emit_order_modify_rejected(
+                    &order,
+                    Some(venue_order_id),
+                    "order is already terminal or no longer tracked",
+                    ts_event,
+                    Some(cmd.command_id),
+                );
+                self.emitter
+                    .emit_order_canceled(&order, Some(venue_order_id), ts_event);
+            }
+            return Ok(());
+        }
         if let Some(venue_order_id) = duplicate_venue_order_id {
             self.emitter.emit_order_modify_rejected(
                 &order,
@@ -1500,6 +1523,11 @@ fn missing_ledger_intent(reason: &str) -> bool {
         || reason.contains("no options order")
 }
 
+fn is_amend_rejection_reason(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("amend") || reason.contains("would_cross")
+}
+
 /// A deterministic venue-side risk halt means the submit did not create an
 /// order. Treat it as a rejection so the strategy can retry instead of
 /// leaving the slot stuck in an ambiguous pending submit.
@@ -1904,6 +1932,8 @@ enum ExecutionAction {
     Canceled(OrderAny, Option<VenueOrderId>),
     Expired(OrderAny, Option<VenueOrderId>),
     Rejected(OrderAny, String),
+    ModifyRejected(OrderAny, Option<VenueOrderId>, String),
+    CancelRejected(OrderAny, Option<VenueOrderId>, String),
     Filled {
         order: OrderAny,
         venue_order_id: VenueOrderId,
@@ -1970,7 +2000,7 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
             let Some(client_order_id) = state.sequences.get(&lookup_sequence).copied() else {
                 return;
             };
-            let terminal = matches!(event.kind.as_str(), "cancelled" | "expired" | "rejected");
+            let mut terminal = matches!(event.kind.as_str(), "cancelled" | "expired");
             let action = {
                 let Some(context) = state.orders.get_mut(&client_order_id) else {
                     return;
@@ -2025,13 +2055,39 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
                     }
                     "cancelled" => Some(ExecutionAction::Canceled(order, venue_order_id)),
                     "expired" => Some(ExecutionAction::Expired(order, venue_order_id)),
-                    "rejected" => Some(ExecutionAction::Rejected(
-                        order,
-                        event
+                    "rejected" => {
+                        let reason = event
                             .reason
                             .clone()
-                            .unwrap_or_else(|| "venue rejected order".to_string()),
-                    )),
+                            .unwrap_or_else(|| "venue rejected order".to_string());
+                        let live = context.accepted
+                            || context.filled_quantity > Decimal::ZERO
+                            || context.venue_order_id.is_some();
+                        if live {
+                            // Match-engine rejection events can also describe a
+                            // refused amend on an already-live order. Removing
+                            // the order context here leaves Nautilus holding a
+                            // PendingUpdate ghost that times out forever.
+                            if context.pending_amend || is_amend_rejection_reason(&reason) {
+                                context.pending_amend = false;
+                                context.amend_intent_id = None;
+                                Some(ExecutionAction::ModifyRejected(
+                                    order,
+                                    venue_order_id,
+                                    reason,
+                                ))
+                            } else {
+                                Some(ExecutionAction::CancelRejected(
+                                    order,
+                                    venue_order_id,
+                                    reason,
+                                ))
+                            }
+                        } else {
+                            terminal = true;
+                            Some(ExecutionAction::Rejected(order, reason))
+                        }
+                    }
                     _ => None,
                 }
             };
@@ -2075,6 +2131,12 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
             }
             ExecutionAction::Rejected(order, reason) => {
                 emitter.emit_order_rejected(&order, &reason, ts_event, false)
+            }
+            ExecutionAction::ModifyRejected(order, venue_order_id, reason) => {
+                emitter.emit_order_modify_rejected(&order, venue_order_id, &reason, ts_event, None)
+            }
+            ExecutionAction::CancelRejected(order, venue_order_id, reason) => {
+                emitter.emit_order_cancel_rejected(&order, venue_order_id, &reason, ts_event, None)
             }
             ExecutionAction::Filled {
                 order,
@@ -2525,6 +2587,67 @@ mod tests {
             .price(Price::from("100.00"))
             .quantity(Quantity::from("0.0100"))
             .build()
+    }
+
+    #[test]
+    fn live_rejected_amend_keeps_order_context_and_clears_pending_amend() {
+        let client_order_id = ClientOrderId::from("O-TEST-REJECT-AMEND");
+        let order = test_order(client_order_id);
+        let state = Arc::new(Mutex::new(ExecutionState {
+            base_currency: Some(Currency::from("BTC")),
+            quote_currency: Some(Currency::from("USDT")),
+            ..Default::default()
+        }));
+        state.lock().unwrap().sequences.insert(5, client_order_id);
+        state.lock().unwrap().orders.insert(
+            client_order_id,
+            OrderContext {
+                order,
+                client_order_id,
+                venue_order_id: Some(VenueOrderId::from("5")),
+                intent_id: None,
+                amend_intent_id: Some("amend-1".into()),
+                current_price: dec!(100),
+                current_quantity: dec!(0.0100),
+                filled_quantity: dec!(0.0001),
+                accepted: true,
+                pending_amend: true,
+                amend_token: 1,
+                last_event_id: None,
+                updated_at: Instant::now(),
+            },
+        );
+        let event: MatchEvent = serde_json::from_value(serde_json::json!({
+            "event_id": {"log_index": 30, "ordinal": 0},
+            "kind": "rejected",
+            "order_sequence": 5,
+            "reason": "amend_would_cross"
+        }))
+        .unwrap();
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            nautilus_model::identifiers::TraderId::from("TESTER-001"),
+            AccountId::from("MATCHENGINE-001"),
+            AccountType::Margin,
+            None,
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+
+        process_match_event(&emitter, &state, event);
+
+        let state = state.lock().unwrap();
+        let context = state
+            .orders
+            .get(&client_order_id)
+            .expect("live order context must be retained");
+        assert!(context.accepted);
+        assert!(!context.pending_amend);
+        assert!(context.amend_intent_id.is_none());
+        assert_eq!(state.sequences.get(&5), Some(&client_order_id));
+        assert!(is_amend_rejection_reason("amend_would_cross"));
+        assert!(is_amend_rejection_reason("AmendWouldCross"));
+        assert!(!is_amend_rejection_reason("post_only"));
     }
 
     #[test]

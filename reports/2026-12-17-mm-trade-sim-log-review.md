@@ -99,3 +99,33 @@ catalog metadata repair, closing-warning throttling, option exit-bid gating,
 and amend cooldown growth. Binaries rebuilt at
 `/Users/raymond/src/liquidity-rs/target/debug/`; live supervisor children were
 left running to avoid quote churn and will pick up fixes on next restart.
+
+## Dec 18 log-audit follow-up
+
+The Dec 18 log check found an ongoing `INFLIGHT_TIMEOUT` ghost-order loop
+(~1.1k perp / ~200 spot modify rejections; one perp order repeated Modify/Query
+289/1,149 times over 2.5h):
+
+- Root cause: a match-engine `rejected` event for a refused amend
+  (`amend_would_cross`) on an already-live/partially-filled order was treated as
+  a terminal order rejection. Nautilus could not apply `OrderRejected` over the
+  pending/partial state (`InvalidStateTrigger`), while the adapter still removed
+  the order context. Later `ModifyOrder` commands returned silently without an
+  event, so Nautilus re-sent them after every inflight timeout.
+- Fixed in `src/adapter/execution.rs`: live `rejected` events now map to
+  `OrderModifyRejected` (clearing pending amend) or `OrderCancelRejected` while
+  retaining the live order context and sequence mapping; `ModifyOrder` for an
+  untracked/stale order emits modify-rejected + local cancel instead of
+  returning silently.
+- Fixed in `src/strategy.rs`: `INFLIGHT_TIMEOUT` modify rejections participate
+  in the per-order exponential amend cooldown.
+- Enhanced `src/trade_sim.rs`: unfilled IOC cancellations (`cancelled`/
+  `canceled`/`expired`) count as skipped and log at debug instead of incrementing
+  errors / triggering asset recovery backoff; options `contract_not_trading`
+  failures apply a 30s per-contract cooldown with debug logging.
+- Enhanced `src/adapter/data.rs`: routine depth-stream `reset` resyncs log at
+  debug and no longer clear the separate mark-price reference (which still
+  expires normally).
+
+Verification after follow-up: **83 tests** passed with the same fmt/clippy/test
+gate.

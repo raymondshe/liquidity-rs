@@ -1,5 +1,8 @@
 # AGENTS.md
 
+## Restriction
+Only change the code of this project. If other project got problem, just write a bug report with root cause for them. 
+
 ## Domain
 - Rust-native liquidity provider for `matchengine-raft`: local GBP/USD spot, BTC/USDT perpetual and QQQ options; external hedging is not implemented.
 - Uses NautilusTrader **0.69.0** with out-of-tree Rust factories. Pin every Nautilus crate identically; `develop` is newer and incompatible.

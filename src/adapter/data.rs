@@ -325,8 +325,14 @@ async fn process_market_data(
                 }
             }
             MarketDataEvent::Resync(reason) => {
-                log::warn!("venue requested depth resync: {reason}");
-                reference_price.clear();
+                // Routine depth-stream resets only invalidate the local book;
+                // the separate mark-price reference remains valid until its
+                // normal staleness bound or a mark/disconnect event.
+                if reason.eq_ignore_ascii_case("reset") {
+                    log::debug!("venue requested depth resync: {reason}");
+                } else {
+                    log::warn!("venue requested depth resync: {reason}");
+                }
                 let mut state = state.lock().expect("data state poisoned");
                 state.book = LocalBook::new();
                 state.last_quote = None;
