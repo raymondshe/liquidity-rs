@@ -71,19 +71,19 @@ impl DepthScales {
         }
     }
 
-    fn bid(&self, level: usize) -> Decimal {
+    pub(crate) fn bid(&self, level: usize) -> Decimal {
         self.bids.get(level).copied().unwrap_or(Decimal::ONE)
     }
 
-    fn ask(&self, level: usize) -> Decimal {
+    pub(crate) fn ask(&self, level: usize) -> Decimal {
         self.asks.get(level).copied().unwrap_or(Decimal::ONE)
     }
 
-    fn bid_gap(&self, level: usize) -> Decimal {
+    pub(crate) fn bid_gap(&self, level: usize) -> Decimal {
         self.bid_gaps.get(level).copied().unwrap_or(Decimal::ONE)
     }
 
-    fn ask_gap(&self, level: usize) -> Decimal {
+    pub(crate) fn ask_gap(&self, level: usize) -> Decimal {
         self.ask_gaps.get(level).copied().unwrap_or(Decimal::ONE)
     }
 }

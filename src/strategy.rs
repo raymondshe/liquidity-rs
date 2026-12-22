@@ -130,14 +130,14 @@ struct ActiveOrder {
 }
 
 /// Smoothly varies per-level sizes so the visible depth keeps changing.
-struct DepthMotion {
+pub(crate) struct DepthMotion {
     rng: u64,
     last_refresh: Instant,
     scales: DepthScales,
 }
 
 impl DepthMotion {
-    fn new(levels: usize, band: Decimal) -> Self {
+    pub(crate) fn new(levels: usize, band: Decimal) -> Self {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9E37_79B9_7F4A_7C15, |duration| {
@@ -153,7 +153,7 @@ impl DepthMotion {
         motion
     }
 
-    fn refresh_if_due(&mut self, levels: usize, band: Decimal, refresh_ms: u64) -> bool {
+    pub(crate) fn refresh_if_due(&mut self, levels: usize, band: Decimal, refresh_ms: u64) -> bool {
         if self.last_refresh.elapsed() < Duration::from_millis(refresh_ms.max(1)) {
             return false;
         }
@@ -162,8 +162,12 @@ impl DepthMotion {
         true
     }
 
+    pub(crate) fn scales(&self) -> &DepthScales {
+        &self.scales
+    }
+
     /// Draws the whole ladder once so the initial book is already varied.
-    fn randomize(&mut self, levels: usize, band: Decimal) {
+    pub(crate) fn randomize(&mut self, levels: usize, band: Decimal) {
         let draw = |motion: &mut Self| Decimal::ONE + band * motion.bipolar();
         self.scales = DepthScales {
             bids: (0..levels).map(|_| draw(self)).collect(),
@@ -235,6 +239,7 @@ fn is_pending_amend_reason(reason: &str) -> bool {
     reason.contains("pending cancel or amend")
         || reason.contains("amend_pending")
         || reason.contains("amend is pending")
+        || reason.contains("amend already in flight")
 }
 
 fn is_inflight_timeout_reason(reason: &str) -> bool {

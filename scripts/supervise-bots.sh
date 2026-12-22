@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Supervise the spot maker, perp maker, options maker and trade simulator.
+# Supervise the spot maker, perp maker, delivery maker, options maker and trade simulator.
 # Restarts any exited child and rotates oversized logs on restart.
 set -u
 
@@ -19,15 +19,32 @@ echo $$ > "$PIDFILE"
 PIDS=()
 cleanup() {
   trap - TERM INT EXIT
+  # Capture grandchildren before terminating the supervising subshells; the
+  # subshells would otherwise exit immediately and reparent long-running
+  # binaries that take longer than a second to shut down.
+  local children=()
+  local pid child
   for pid in "${PIDS[@]:-}"; do
     [ -n "$pid" ] || continue
-    pkill -TERM -P "$pid" 2>/dev/null || true
+    while IFS= read -r child; do
+      [ -n "$child" ] && children+=("$child")
+    done < <(pgrep -P "$pid" 2>/dev/null || true)
+  done
+  for pid in "${PIDS[@]:-}"; do
+    [ -n "$pid" ] || continue
     kill -TERM "$pid" 2>/dev/null || true
   done
-  sleep 1
+  for child in "${children[@]:-}"; do
+    [ -n "$child" ] || continue
+    kill -TERM "$child" 2>/dev/null || true
+  done
+  sleep 2
+  for child in "${children[@]:-}"; do
+    [ -n "$child" ] || continue
+    kill -KILL "$child" 2>/dev/null || true
+  done
   for pid in "${PIDS[@]:-}"; do
     [ -n "$pid" ] || continue
-    pkill -KILL -P "$pid" 2>/dev/null || true
     kill -KILL "$pid" 2>/dev/null || true
   done
   rm -f "$PIDFILE"
@@ -73,10 +90,23 @@ supervise perp-mm liquidity-rs-perp.log \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
+supervise delivery-mm delivery-mm.log \
+  env DELIVERY_REST_URL=http://127.0.0.1:8080 DELIVERY_USER_ID=1 \
+  DELIVERY_TRADING_ENABLED=true DELIVERY_ORDER_SIZE=1 DELIVERY_MAX_POSITION=10 \
+  DELIVERY_HALF_SPREAD_BPS=2 DELIVERY_INVENTORY_SKEW_BPS=5 \
+  DELIVERY_DEPTH_LEVELS=5 DELIVERY_DEPTH_STEP_BPS=2 \
+  DELIVERY_DEPTH_SIZE_GROWTH=1.35 DELIVERY_DEPTH_SIZE_JITTER=0.15 \
+  DELIVERY_DEPTH_REFRESH_MS=4000 \
+  DELIVERY_REFRESH_MS=1000 DELIVERY_RECONCILE_EVERY=5 RUST_LOG=info \
+  ./target/debug/delivery_mm &
+PIDS+=("$!")
+
 supervise trade-sim trade-sim.log \
-  env SIM_ASSETS=spot,perp,options SIM_USER_ID=2 SIM_TRADING_ENABLED=true \
+  env SIM_ASSETS=spot,perp,options,delivery SIM_USER_ID=2 SIM_TRADING_ENABLED=true \
   SIM_SPOT_SIZE=1 SIM_PERP_SIZE=0.001 SIM_PERP_LEVERAGE=5 \
   SIM_OPTIONS_EXPIRY_CUTOFF_SECS=300 \
+  SIM_DELIVERY_SIZE=1 SIM_DELIVERY_LEVERAGE=5 \
+  SIM_DELIVERY_FUND_AMOUNT=0.1 SIM_DELIVERY_MIN_COLLATERAL=0.05 \
   SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
   ./target/debug/trade_sim &
 PIDS+=("$!")

@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod config;
+pub mod delivery;
 pub mod options;
 pub mod quoting;
 pub mod recovery;

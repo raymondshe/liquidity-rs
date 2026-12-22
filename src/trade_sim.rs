@@ -1,4 +1,4 @@
-//! BFF-only trade simulator for spot, perpetual and options.
+//! BFF-only trade simulator for spot, perpetual, options and delivery futures.
 //!
 //! Every cycle the simulator reads each product's live order book from the
 //! BFF, places a marketable IOC limit order at the opposite best quote (buy at
@@ -26,13 +26,14 @@ use crate::{
     venue_write_lock::{VenueWriteLock, default_venue_lock_path},
 };
 
-const DEFAULT_ASSET_LIST: &str = "spot,perp,options";
+const DEFAULT_ASSET_LIST: &str = "spot,perp,options,delivery";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Asset {
     Spot,
     Perp,
     Options,
+    Delivery,
 }
 
 impl Asset {
@@ -41,6 +42,7 @@ impl Asset {
             Self::Spot => "spot",
             Self::Perp => "perp",
             Self::Options => "options",
+            Self::Delivery => "delivery",
         }
     }
 
@@ -49,6 +51,9 @@ impl Asset {
             "spot" => Ok(Self::Spot),
             "perp" | "perpetual" => Ok(Self::Perp),
             "options" | "option" => Ok(Self::Options),
+            "delivery" | "deliveries" | "delivery_futures" | "delivery-futures" => {
+                Ok(Self::Delivery)
+            }
             other => bail!("invalid SIM_ASSETS entry {other:?}"),
         }
     }
@@ -76,6 +81,12 @@ struct SimConfig {
     options_fund_usd: Decimal,
     options_min_collateral: Decimal,
     options_expiry_cutoff_ms: u64,
+    delivery_targets: Vec<String>,
+    delivery_size: Decimal,
+    delivery_leverage: u32,
+    delivery_fund_amount: Decimal,
+    delivery_min_collateral: Decimal,
+    delivery_cutoff_ms: u64,
     funding_wait_ms: u64,
     max_option_attempts: usize,
     max_cycles: u64,
@@ -110,6 +121,14 @@ impl SimConfig {
             options_expiry_cutoff_ms: parse_env::<u64>("SIM_OPTIONS_EXPIRY_CUTOFF_SECS", "300")?
                 .checked_mul(1000)
                 .context("SIM_OPTIONS_EXPIRY_CUTOFF_SECS is too large")?,
+            delivery_targets: parse_list_env("SIM_DELIVERY_TARGETS"),
+            delivery_size: parse_env("SIM_DELIVERY_SIZE", "1")?,
+            delivery_leverage: parse_env("SIM_DELIVERY_LEVERAGE", "5")?,
+            delivery_fund_amount: parse_env("SIM_DELIVERY_FUND_AMOUNT", "0.1")?,
+            delivery_min_collateral: parse_env("SIM_DELIVERY_MIN_COLLATERAL", "0.05")?,
+            delivery_cutoff_ms: parse_env::<u64>("SIM_DELIVERY_CUTOFF_SECS", "300")?
+                .checked_mul(1000)
+                .context("SIM_DELIVERY_CUTOFF_SECS is too large")?,
             funding_wait_ms: parse_env("SIM_FUND_WAIT_MS", "15000")?,
             max_option_attempts: parse_env("SIM_MAX_OPTION_ATTEMPTS", "16")?,
             max_cycles: parse_env("SIM_MAX_CYCLES", "0")?,
@@ -131,6 +150,10 @@ impl SimConfig {
             || config.options_leverage == 0
             || config.options_fund_usd < Decimal::ZERO
             || config.options_min_collateral < Decimal::ZERO
+            || config.delivery_size <= Decimal::ZERO
+            || config.delivery_leverage == 0
+            || config.delivery_fund_amount < Decimal::ZERO
+            || config.delivery_min_collateral < Decimal::ZERO
         {
             bail!("invalid trade simulator configuration");
         }
@@ -167,7 +190,7 @@ fn parse_assets(value: &str) -> Result<Vec<Asset>> {
         }
     }
     if assets.is_empty() {
-        bail!("SIM_ASSETS must enable at least one of spot, perp, options");
+        bail!("SIM_ASSETS must enable at least one of spot, perp, options, delivery");
     }
     Ok(assets)
 }
@@ -243,6 +266,73 @@ struct StateView {
     book: Option<BookSnap>,
     #[serde(default)]
     orders: Option<OrdersSnap>,
+    #[serde(default)]
+    backend: Option<BackendSnap>,
+    #[serde(default)]
+    perp: Option<PerpStateSnap>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BackendSnap {
+    #[serde(default)]
+    phase: String,
+    #[serde(default, alias = "trading_status")]
+    trading_status: String,
+    #[serde(default, alias = "cutoff_time")]
+    cutoff_time: Option<u64>,
+    #[serde(default, alias = "delivery_last_trade_ts")]
+    delivery_last_trade_ts: Option<u64>,
+    #[serde(default, alias = "delivery_expiry_ts")]
+    delivery_expiry_ts: Option<u64>,
+    #[serde(default, alias = "delivery_contract")]
+    delivery_contract: Option<u32>,
+}
+
+impl BackendSnap {
+    fn is_trading(&self) -> bool {
+        let phase = self.phase.trim().to_ascii_lowercase();
+        let status = self.trading_status.trim().to_ascii_uppercase();
+        (phase.is_empty() || phase == "trading") && (status.is_empty() || status == "TRADING")
+    }
+
+    fn cutoff_time(&self) -> Option<u64> {
+        self.cutoff_time
+            .or(self.delivery_last_trade_ts)
+            .or(self.delivery_expiry_ts)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PerpStateSnap {
+    #[serde(default)]
+    instrument: Option<u32>,
+    #[serde(default)]
+    positions: Vec<PositionEntrySnap>,
+    #[serde(default)]
+    account: Option<AccountSnap>,
+}
+
+#[derive(Deserialize, Default)]
+struct PositionEntrySnap {
+    #[serde(default)]
+    position: PositionSnapshot,
+}
+
+#[derive(Deserialize, Default)]
+struct PositionSnapshot {
+    #[serde(default)]
+    instrument: Option<u32>,
+    #[serde(default)]
+    size: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Deserialize, Default)]
+struct AccountSnap {
+    #[serde(default)]
+    available: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -317,6 +407,8 @@ struct SymbolConfigState {
     base_lot: String,
     #[serde(default)]
     quote_asset: Option<AssetCode>,
+    #[serde(default)]
+    base_asset: Option<AssetCode>,
 }
 
 #[derive(Deserialize)]
@@ -397,6 +489,104 @@ fn parse_state_quote(state: &StateView) -> Option<BookQuote> {
         qty_step,
         quote_asset,
     })
+}
+
+fn delivery_position(state: &StateView) -> Decimal {
+    let contract = state
+        .perp
+        .as_ref()
+        .and_then(|perp| perp.instrument)
+        .or_else(|| {
+            state
+                .backend
+                .as_ref()
+                .and_then(|backend| backend.delivery_contract)
+        })
+        .unwrap_or(0);
+    state
+        .perp
+        .as_ref()
+        .map(|perp| {
+            perp.positions
+                .iter()
+                .filter(|entry| !entry.position.state.trim().eq_ignore_ascii_case("closed"))
+                .filter(|entry| {
+                    contract == 0
+                        || entry
+                            .position
+                            .instrument
+                            .is_none_or(|instrument| instrument == contract)
+                })
+                .filter_map(|entry| entry.position.size.trim().parse::<Decimal>().ok())
+                .sum()
+        })
+        .unwrap_or(Decimal::ZERO)
+}
+
+fn delivery_available(state: &StateView) -> Decimal {
+    state
+        .perp
+        .as_ref()
+        .and_then(|perp| perp.account.as_ref())
+        .and_then(|account| account.available.trim().parse::<Decimal>().ok())
+        .unwrap_or(Decimal::ZERO)
+}
+
+fn delivery_base_asset(state: &StateView) -> String {
+    state
+        .symbol
+        .as_ref()
+        .and_then(|symbol| symbol.config.base_asset.as_ref())
+        .map(|asset| asset.code.trim().to_string())
+        .filter(|code| !code.is_empty())
+        .unwrap_or_default()
+}
+
+fn select_delivery_targets(value: &Value, pinned: &[String]) -> Vec<String> {
+    let mut discovered: Vec<String> = value
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    row.get("product")
+                        .and_then(Value::as_str)
+                        .is_some_and(|product| product.eq_ignore_ascii_case("delivery"))
+                })
+                .filter_map(|row| {
+                    row.get("id")
+                        .or_else(|| row.get("targetId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    discovered.sort();
+    discovered.dedup();
+    let pinned: Vec<String> = pinned
+        .iter()
+        .map(|target| target.trim().to_string())
+        .filter(|target| !target.is_empty())
+        .collect();
+    if pinned.is_empty() {
+        return discovered;
+    }
+    let allowed: HashSet<&str> = pinned.iter().map(String::as_str).collect();
+    let matched: Vec<String> = discovered
+        .iter()
+        .filter(|target| allowed.contains(target.as_str()))
+        .cloned()
+        .collect();
+    if !matched.is_empty() {
+        matched
+    } else if discovered.is_empty() {
+        pinned
+    } else {
+        discovered
+    }
 }
 
 fn cap_quantity(
@@ -707,6 +897,10 @@ impl Bff {
         self.get_typed("/eapi/v1/exchangeInfo", &[]).await
     }
 
+    async fn backends(&self) -> Result<Value> {
+        self.get_value("/api/v1/backends", &[]).await
+    }
+
     async fn perp_position(&self, target: &str, user_id: u64) -> Result<Decimal> {
         let value = self
             .get_value(
@@ -819,6 +1013,25 @@ impl Bff {
             "target": target,
             "from": "spot",
             "to": "options",
+            "amount": fmt_decimal(amount),
+            "client_transfer_id": client_transfer_id,
+        });
+        self.post_value("/demo/api/wallet/transfer", &body).await?;
+        Ok(())
+    }
+
+    async fn transfer_spot_to_delivery(
+        &self,
+        user_id: u64,
+        target: &str,
+        amount: Decimal,
+        client_transfer_id: &str,
+    ) -> Result<()> {
+        let body = json!({
+            "user_id": user_id,
+            "target": target,
+            "from": "spot",
+            "to": "delivery",
             "amount": fmt_decimal(amount),
             "client_transfer_id": client_transfer_id,
         });
@@ -1023,6 +1236,91 @@ impl Bff {
         Ok(())
     }
 
+    async fn place_delivery(
+        &self,
+        config: &SimConfig,
+        target: &str,
+        plan: &TradePlan,
+        client_order_id: String,
+    ) -> Result<String> {
+        let body = json!({
+            "side": plan.side.as_str(),
+            "user_id": config.user_id,
+            "target": target,
+            "type": "Limit",
+            "tif": "IOC",
+            "price": fmt_decimal(plan.price),
+            "volume": fmt_decimal(plan.quantity),
+            "volume_unit": "base",
+            "post_only": false,
+            "reduce_only": plan.reduce_only,
+            "leverage": config.delivery_leverage,
+            "maker_fee_rate": "0",
+            "taker_fee_rate": "0",
+            "client_order_id": client_order_id,
+            "wait_ms": config.order_wait_ms.min(2_000),
+        });
+        let response = self.post_value("/api/v1/orders", &body).await?;
+        if let Some(error) = response.get("error").and_then(Value::as_str) {
+            bail!("delivery order rejected: {error}");
+        }
+        let initial_state = response
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if is_terminal_state(&initial_state) {
+            return Ok(initial_state);
+        }
+        let Some(intent_id) = response.get("intent_id").and_then(json_id) else {
+            let filled = response
+                .get("events")
+                .and_then(Value::as_array)
+                .is_some_and(|events| !events.is_empty());
+            if filled {
+                return Ok("filled".to_string());
+            }
+            return Ok(if initial_state.is_empty() {
+                "accepted".to_string()
+            } else {
+                initial_state
+            });
+        };
+        let status_path = format!("/api/v1/orders/{intent_id}?target={target}");
+        let deadline = Instant::now() + Duration::from_millis(config.order_wait_ms);
+        let mut last = if initial_state.is_empty() {
+            "pending_submit".to_string()
+        } else {
+            initial_state
+        };
+        loop {
+            match self.get_value(&status_path, &[]).await {
+                Ok(status) => {
+                    if let Some(state) = status
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .filter(|state| !state.is_empty())
+                    {
+                        last = state.to_string();
+                    }
+                    if is_terminal_state(&last) {
+                        return Ok(last);
+                    }
+                }
+                Err(error) => debug!("delivery order status poll {status_path}: {error}"),
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(now)),
+            )
+            .await;
+        }
+        Ok(last)
+    }
+
     async fn place_option(
         &self,
         config: &SimConfig,
@@ -1110,6 +1408,13 @@ struct Simulator {
     spot_write_lock: Option<PathBuf>,
     perp_write_lock: Option<PathBuf>,
     option_cooldowns: HashMap<String, Instant>,
+    delivery_targets: Vec<String>,
+    delivery_cursor: usize,
+    delivery_next: HashMap<String, Side>,
+    delivery_cooldowns: HashMap<String, Instant>,
+    delivery_write_locks: HashMap<String, PathBuf>,
+    last_delivery_refresh: Instant,
+    last_delivery_fund_check: Instant,
     stats: Stats,
     cycle: u64,
 }
@@ -1118,7 +1423,7 @@ impl Simulator {
     fn new(config: SimConfig, bff: Bff) -> Self {
         let initial = Duration::from_millis(config.recovery_initial_ms);
         let max = Duration::from_millis(config.recovery_max_ms);
-        let recovery = [Asset::Spot, Asset::Perp, Asset::Options]
+        let recovery = [Asset::Spot, Asset::Perp, Asset::Options, Asset::Delivery]
             .into_iter()
             .map(|asset| (asset, RecoveryBackoff::new(initial, max)))
             .collect();
@@ -1143,6 +1448,13 @@ impl Simulator {
             spot_write_lock,
             perp_write_lock,
             option_cooldowns: HashMap::new(),
+            delivery_targets: Vec::new(),
+            delivery_cursor: 0,
+            delivery_next: HashMap::new(),
+            delivery_cooldowns: HashMap::new(),
+            delivery_write_locks: HashMap::new(),
+            last_delivery_refresh: Instant::now() - Duration::from_secs(3600),
+            last_delivery_fund_check: Instant::now(),
             stats: Stats::default(),
             cycle: 0,
         }
@@ -1212,6 +1524,13 @@ impl Simulator {
         }
         if config.has(Asset::Perp) && !targets.contains(&config.perp_target) {
             targets.push(config.perp_target.clone());
+        }
+        if config.has(Asset::Delivery) {
+            for target in &self.delivery_targets {
+                if !targets.contains(target) {
+                    targets.push(target.clone());
+                }
+            }
         }
         for target in targets {
             let state = match self
@@ -1286,8 +1605,135 @@ impl Simulator {
                 self.options_contracts.first().map(|c| &c.symbol)
             );
         }
+        if self.config.has(Asset::Delivery) {
+            self.refresh_delivery_targets().await;
+            if self.config.trading_enabled
+                && let Err(error) = self.ensure_delivery_collateral().await
+            {
+                warn!("delivery collateral check failed: {error:#}");
+            }
+            info!(
+                "trade simulator delivery: {} target(s) (first={:?})",
+                self.delivery_targets.len(),
+                self.delivery_targets.first()
+            );
+        }
         self.recover_stale_orders().await;
         self.last_order_sweep = Instant::now();
+        Ok(())
+    }
+
+    async fn refresh_delivery_targets(&mut self) {
+        self.last_delivery_refresh = Instant::now();
+        let value = match self.bff.backends().await {
+            Ok(value) => value,
+            Err(error) => {
+                debug!("unable to read delivery backends: {error}");
+                if self.delivery_targets.is_empty() && !self.config.delivery_targets.is_empty() {
+                    self.delivery_targets = self.config.delivery_targets.clone();
+                }
+                return;
+            }
+        };
+        let targets = select_delivery_targets(&value, &self.config.delivery_targets);
+        if targets != self.delivery_targets {
+            info!(
+                "trade simulator delivery targets: active={} targets={:?}",
+                targets.len(),
+                targets
+            );
+            self.delivery_targets = targets;
+            let active: HashSet<&str> = self.delivery_targets.iter().map(String::as_str).collect();
+            self.delivery_next
+                .retain(|target, _| active.contains(target.as_str()));
+            self.delivery_cooldowns
+                .retain(|target, _| active.contains(target.as_str()));
+            self.delivery_write_locks
+                .retain(|target, _| active.contains(target.as_str()));
+            if self.delivery_targets.is_empty() {
+                self.delivery_cursor = 0;
+            } else {
+                self.delivery_cursor %= self.delivery_targets.len();
+            }
+        }
+    }
+
+    async fn ensure_delivery_collateral(&mut self) -> Result<()> {
+        self.last_delivery_fund_check = Instant::now();
+        let config = self.config.clone();
+        let mut checked_bases = HashSet::new();
+        for target in self.delivery_targets.clone() {
+            let state = match self.bff.state(&target, 1, config.user_id).await {
+                Ok(state) => state,
+                Err(error) => {
+                    debug!("delivery collateral state {target} failed: {error}");
+                    continue;
+                }
+            };
+            let base = delivery_base_asset(&state);
+            if base.is_empty() || !checked_bases.insert(base.clone()) {
+                continue;
+            }
+            let available = delivery_available(&state);
+            if available >= config.delivery_min_collateral {
+                continue;
+            }
+            let spot_free = match self
+                .bff
+                .asset_free(&config.spot_target, config.user_id, &base)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!("delivery collateral spot {base} check failed: {error}");
+                    continue;
+                }
+            };
+            let reserve = Decimal::new(1, 3);
+            let amount = config
+                .delivery_fund_amount
+                .min((spot_free - reserve).max(Decimal::ZERO));
+            if amount <= Decimal::ZERO {
+                warn!(
+                    "delivery collateral {base} available={available} below {} and spot free is {spot_free}",
+                    config.delivery_min_collateral
+                );
+                continue;
+            }
+            info!(
+                "funding delivery user {} {} with {amount} {base} from spot {} (available={available})",
+                config.user_id, target, config.spot_target
+            );
+            let transfer_id = format!("trade-sim-delivery-fund-{base}-{}", now_ms());
+            if let Err(error) = self
+                .bff
+                .transfer_spot_to_delivery(config.user_id, &target, amount, &transfer_id)
+                .await
+            {
+                warn!("spot->delivery funding transfer for {target} failed: {error:#}");
+                continue;
+            }
+            let expected = available + amount;
+            let deadline = Instant::now() + Duration::from_millis(config.funding_wait_ms);
+            let mut settled = false;
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Ok(state) = self.bff.state(&target, 1, config.user_id).await {
+                    let now = delivery_available(&state);
+                    if now >= expected || now >= config.delivery_min_collateral {
+                        info!("delivery collateral {base} now available={now}");
+                        settled = true;
+                        break;
+                    }
+                }
+            }
+            if !settled {
+                warn!(
+                    "delivery funding for {base} did not settle within {}ms",
+                    config.funding_wait_ms
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1426,14 +1872,27 @@ impl Simulator {
         if self.config.has(Asset::Options) {
             self.trade_options().await;
         }
+        if self.config.has(Asset::Delivery) {
+            if self.last_delivery_refresh.elapsed() >= Duration::from_secs(30) {
+                self.refresh_delivery_targets().await;
+            }
+            if self.config.trading_enabled
+                && self.last_delivery_fund_check.elapsed() >= Duration::from_secs(30)
+                && let Err(error) = self.ensure_delivery_collateral().await
+            {
+                warn!("delivery collateral check failed: {error:#}");
+            }
+            self.trade_delivery().await;
+        }
         if self.cycle.is_multiple_of(10) {
             info!(
-                "trade sim summary: placed={} filled={} skipped={} errors={} options_contracts={}",
+                "trade sim summary: placed={} filled={} skipped={} errors={} options_contracts={} delivery_targets={}",
                 self.stats.placed,
                 self.stats.filled,
                 self.stats.skipped,
                 self.stats.errors,
-                self.options_contracts.len()
+                self.options_contracts.len(),
+                self.delivery_targets.len()
             );
         }
         self.cycle += 1;
@@ -1735,6 +2194,168 @@ impl Simulator {
         }
     }
 
+    async fn trade_delivery(&mut self) {
+        if !self.asset_ready(Asset::Delivery) {
+            return;
+        }
+        if self.delivery_targets.is_empty() {
+            self.stats.skipped += 1;
+            return;
+        }
+        let len = self.delivery_targets.len();
+        for _ in 0..len {
+            let index = self.delivery_cursor % len;
+            let target = self.delivery_targets[index].clone();
+            if self
+                .delivery_cooldowns
+                .get(&target)
+                .is_some_and(|until| *until > Instant::now())
+            {
+                self.delivery_cursor = (index + 1) % len;
+                continue;
+            }
+            match self.try_trade_delivery(&target).await {
+                DeliveryOutcome::Placed { close } => {
+                    self.asset_success(Asset::Delivery);
+                    self.delivery_cursor = if close { (index + 1) % len } else { index };
+                    return;
+                }
+                DeliveryOutcome::Skip => {
+                    self.delivery_cursor = (index + 1) % len;
+                }
+            }
+        }
+        self.stats.skipped += 1;
+        debug!("delivery: no executable target among {len} target(s)");
+    }
+
+    async fn try_trade_delivery(&mut self, target: &str) -> DeliveryOutcome {
+        let config = self.config.clone();
+        let state = match self
+            .bff
+            .state(target, config.book_depth, config.user_id)
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                debug!("delivery state {target} failed: {error}");
+                self.asset_failure(Asset::Delivery);
+                return DeliveryOutcome::Skip;
+            }
+        };
+        if let Some(backend) = state.backend.as_ref() {
+            if !backend.is_trading() {
+                debug!(
+                    "delivery {target}: not trading phase={} status={}",
+                    backend.phase, backend.trading_status
+                );
+                return DeliveryOutcome::Skip;
+            }
+            let now = now_ms();
+            if backend
+                .cutoff_time()
+                .is_some_and(|cutoff| now.saturating_add(config.delivery_cutoff_ms) >= cutoff)
+            {
+                debug!("delivery {target}: inside pre-expiry cutoff; skipping");
+                return DeliveryOutcome::Skip;
+            }
+        }
+        let Some(quote) = parse_state_quote(&state) else {
+            return DeliveryOutcome::Skip;
+        };
+        let position = delivery_position(&state);
+        let next_side = self.delivery_next.get(target).copied().unwrap_or(Side::Buy);
+        let Some(plan) = plan_position_trade(
+            &quote,
+            position,
+            next_side,
+            config.delivery_size,
+            true,
+            config.take_full_level,
+        ) else {
+            debug!(
+                "delivery {target}: no executable BBO bid={} ask={} position={position}",
+                quote.best_bid, quote.best_ask
+            );
+            return DeliveryOutcome::Skip;
+        };
+        if !config.trading_enabled {
+            info!(
+                "[dry-run] delivery {target} {} {} @ {} reduce_only={} (position={}, bid={} ask={})",
+                plan.side.as_str(),
+                fmt_decimal(plan.quantity),
+                fmt_decimal(plan.price),
+                plan.reduce_only,
+                position,
+                fmt_decimal(quote.best_bid),
+                fmt_decimal(quote.best_ask)
+            );
+            if !plan.reduce_only {
+                self.delivery_next
+                    .insert(target.to_string(), next_side.opposite());
+            }
+            return DeliveryOutcome::Placed {
+                close: plan.reduce_only,
+            };
+        }
+        let lock_path = self
+            .delivery_write_locks
+            .entry(target.to_string())
+            .or_insert_with(|| default_venue_lock_path(target))
+            .clone();
+        let _lock = match VenueWriteLock::acquire(&lock_path, Duration::from_secs(10)).await {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.asset_failure(Asset::Delivery);
+                self.stats.errors += 1;
+                warn!("trade sim delivery write lock unavailable for {target}: {error}");
+                return DeliveryOutcome::Skip;
+            }
+        };
+        let client_order_id = self.next_client_id("delivery");
+        let result = self
+            .bff
+            .place_delivery(&config, target, &plan, client_order_id)
+            .await;
+        let collateral_shortfall = result.as_ref().err().is_some_and(|error| {
+            let message = error.to_string().to_ascii_lowercase();
+            message.contains("insufficient delivery") && message.contains("collateral")
+        });
+        if let Err(error) = &result
+            && is_contract_not_trading_error(&error.to_string())
+        {
+            self.delivery_cooldowns
+                .insert(target.to_string(), Instant::now() + Duration::from_secs(30));
+            self.stats.skipped += 1;
+            debug!("delivery {target}: contract not trading; cooling down for 30s");
+            return DeliveryOutcome::Skip;
+        }
+        match self.record_outcome("delivery", target, &quote, &plan, result) {
+            TradeOutcome::Filled => {
+                if !plan.reduce_only {
+                    self.delivery_next
+                        .insert(target.to_string(), next_side.opposite());
+                }
+                DeliveryOutcome::Placed {
+                    close: plan.reduce_only,
+                }
+            }
+            TradeOutcome::Unfilled => {
+                self.asset_success(Asset::Delivery);
+                DeliveryOutcome::Skip
+            }
+            TradeOutcome::Failed => {
+                if collateral_shortfall {
+                    // Force the regular funding check on the next cycle
+                    // instead of waiting for the periodic timer to expire.
+                    self.last_delivery_fund_check = Instant::now() - Duration::from_secs(30);
+                }
+                self.asset_failure(Asset::Delivery);
+                DeliveryOutcome::Skip
+            }
+        }
+    }
+
     async fn trade_options(&mut self) {
         if !self.asset_ready(Asset::Options) {
             return;
@@ -1989,6 +2610,11 @@ async fn shutdown_signal() {
 }
 
 enum OptionOutcome {
+    Placed { close: bool },
+    Skip,
+}
+
+enum DeliveryOutcome {
     Placed { close: bool },
     Skip,
 }
@@ -2289,5 +2915,107 @@ mod tests {
                 timestamp_ms: Some(123),
             }]
         );
+    }
+
+    #[test]
+    fn asset_parsing_accepts_delivery_aliases() {
+        assert_eq!(parse_assets("delivery").unwrap(), vec![Asset::Delivery]);
+        assert_eq!(
+            parse_assets("spot, delivery-futures, deliveries").unwrap(),
+            vec![Asset::Spot, Asset::Delivery]
+        );
+        assert!(
+            parse_assets("spot,perp,options,delivery")
+                .unwrap()
+                .contains(&Asset::Delivery)
+        );
+    }
+
+    #[test]
+    fn delivery_target_discovery_filters_dedups_and_honors_pins() {
+        let backends = json!({
+            "targets": [
+                {"id": "btcusd-261225", "product": "delivery"},
+                {"id": "btcusd-261225", "product": "delivery"},
+                {"id": "ethusd-261225", "product": "delivery"},
+                {"id": "gbpusd", "product": "spot"}
+            ]
+        });
+        assert_eq!(
+            select_delivery_targets(&backends, &[]),
+            vec!["btcusd-261225", "ethusd-261225"]
+        );
+        assert_eq!(
+            select_delivery_targets(&backends, &["ethusd-261225".into()]),
+            vec!["ethusd-261225"]
+        );
+        assert_eq!(
+            select_delivery_targets(&json!({"targets": []}), &["btcusd-261225".into()]),
+            vec!["btcusd-261225"]
+        );
+    }
+
+    #[test]
+    fn delivery_state_parses_quote_position_and_collateral() {
+        let state: StateView = serde_json::from_value(json!({
+            "backend": {
+                "id": "btcusd-261225",
+                "product": "delivery",
+                "phase": "trading",
+                "tradingStatus": "TRADING",
+                "delivery_contract": 1,
+                "deliveryExpiryTs": 1798185600000_i64,
+                "cutoffTime": 1798185000000_i64
+            },
+            "symbol": {
+                "config": {
+                    "base_asset": {"code": "BTC"},
+                    "quote_asset": {"code": "USD"},
+                    "price_tick": "0.1",
+                    "base_lot": "1"
+                }
+            },
+            "book": {
+                "depth": {
+                    "bids": [{"price": "44985.9", "volume": "1"}],
+                    "asks": [{"price": "45004", "volume": "2"}]
+                }
+            },
+            "perp": {
+                "instrument": 1,
+                "positions": [
+                    {"position": {"instrument": 1, "size": "-1", "state": "Open"}},
+                    {"position": {"instrument": 2, "size": "3", "state": "Open"}},
+                    {"position": {"instrument": 1, "size": "0", "state": "Closed"}}
+                ],
+                "account": {"available": "0.5"}
+            }
+        }))
+        .unwrap();
+        let backend = state.backend.as_ref().unwrap();
+        assert!(backend.is_trading());
+        assert_eq!(backend.cutoff_time(), Some(1798185000000));
+        let quote = parse_state_quote(&state).unwrap();
+        assert_eq!(quote.best_bid, dec!(44985.9));
+        assert_eq!(quote.best_ask, dec!(45004));
+        assert_eq!(quote.price_tick, dec!(0.1));
+        assert_eq!(quote.qty_step, dec!(1));
+        assert_eq!(delivery_position(&state), dec!(-1));
+        assert_eq!(delivery_available(&state), dec!(0.5));
+        assert_eq!(delivery_base_asset(&state), "BTC");
+
+        let state2: StateView = serde_json::from_value(json!({
+            "backend": {"delivery_contract": 2},
+            "perp": {
+                "instrument": 2,
+                "positions": [
+                    {"position": {"instrument": 1, "size": "4", "state": "Open"}},
+                    {"position": {"instrument": 2, "size": "0", "state": "Closed"}}
+                ],
+                "account": {"available": "0.1"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(delivery_position(&state2), dec!(0));
     }
 }
