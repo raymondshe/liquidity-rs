@@ -1,3 +1,4 @@
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -41,6 +42,28 @@ pub struct StateResponse {
 pub struct PerpView {
     #[serde(default)]
     pub mark: Option<PerpMark>,
+    #[serde(default)]
+    pub instrument: Option<u32>,
+    #[serde(default)]
+    pub positions: Vec<PerpPositionEntry>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PerpPositionEntry {
+    #[serde(default)]
+    pub position: PerpPosition,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PerpPosition {
+    #[serde(default)]
+    pub user: Option<u64>,
+    #[serde(default)]
+    pub instrument: Option<u32>,
+    #[serde(default)]
+    pub size: String,
+    #[serde(default)]
+    pub state: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -52,6 +75,32 @@ pub struct PerpMark {
 }
 
 impl PerpView {
+    /// Current signed net position for one user/instrument as reported by
+    /// the venue state. Closed rows and other instruments are ignored.
+    pub fn net_position(&self, user_id: u64) -> Option<Decimal> {
+        let instrument = self.instrument;
+        self.positions
+            .iter()
+            .filter(|entry| !entry.position.state.eq_ignore_ascii_case("closed"))
+            .filter(|entry| {
+                instrument.is_none()
+                    || entry
+                        .position
+                        .instrument
+                        .is_none_or(|id| Some(id) == instrument)
+            })
+            .filter(|entry| entry.position.user.is_none_or(|user| user == user_id))
+            .try_fold(Decimal::ZERO, |total, entry| {
+                entry
+                    .position
+                    .size
+                    .trim()
+                    .parse::<Decimal>()
+                    .ok()
+                    .map(|size| total + size)
+            })
+    }
+
     /// Venue mark price, falling back to the index price.
     pub fn fair_price(&self) -> Option<String> {
         self.mark
@@ -308,4 +357,33 @@ pub struct ErrorEnvelope {
 pub struct ApiError {
     pub kind: Option<String>,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal_macros::dec;
+
+    use super::*;
+
+    #[test]
+    fn perp_view_net_position_filters_user_instrument_and_closed_rows() {
+        let view: PerpView = serde_json::from_value(serde_json::json!({
+            "instrument": 1,
+            "positions": [
+                {"position": {"user": 1, "instrument": 1, "size": "-0.0007", "state": "Open"}},
+                {"position": {"user": 2, "instrument": 1, "size": "5", "state": "Open"}},
+                {"position": {"user": 1, "instrument": 2, "size": "3", "state": "Open"}},
+                {"position": {"user": 1, "instrument": 1, "size": "9", "state": "Closed"}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(view.net_position(1), Some(dec!(-0.0007)));
+        assert_eq!(view.net_position(2), Some(dec!(5)));
+    }
+
+    #[test]
+    fn perp_view_empty_positions_is_flat() {
+        let view: PerpView = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(view.net_position(1), Some(dec!(0)));
+    }
 }

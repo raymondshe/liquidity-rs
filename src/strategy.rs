@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fmt::Debug,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -48,6 +49,10 @@ pub struct SpotMarketMakerConfig {
     /// Mark-price reference for perpetual markets. When present it replaces
     /// the local book mid as fair value.
     pub reference_price: Option<ReferencePrice>,
+    /// Latest venue-reported signed position for perpetual markets. The local
+    /// Nautilus portfolio can drift from the ledger after venue restarts or
+    /// missed fills; quoting caps/skew should follow the authoritative venue.
+    pub venue_position: Option<Arc<Mutex<Option<Decimal>>>>,
     /// Initial delay before retrying after a venue halt/rejection.
     pub recovery_initial_ms: u64,
     /// Maximum exponential recovery delay.
@@ -69,6 +74,7 @@ impl SpotMarketMakerConfig {
             depth_size_jitter: Decimal::new(15, 2),
             depth_refresh_ms: 4_000,
             reference_price: None,
+            venue_position: None,
             recovery_initial_ms: 1_000,
             recovery_max_ms: 30_000,
         }
@@ -407,7 +413,13 @@ impl SpotMarketMaker {
             let free_quote = free_for(instrument.quote_currency());
             (free_base, free_quote)
         };
-        let net_position = self.portfolio().net_position(&self.config.instrument_id);
+        let local_position = self.portfolio().net_position(&self.config.instrument_id);
+        let net_position = self
+            .config
+            .venue_position
+            .as_ref()
+            .and_then(|sync| sync.lock().ok().and_then(|guard| *guard))
+            .unwrap_or(local_position);
         Ok(AccountSnapshot {
             net_position,
             free_base,

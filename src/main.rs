@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -128,6 +129,47 @@ async fn main() -> Result<()> {
     if perpetual {
         strategy_config.base.strategy_id = Some(StrategyId::from("PERP_MM-001"));
         strategy_config.reference_price = Some(reference_price.clone());
+        let venue_position = Arc::new(Mutex::new(
+            state
+                .perp
+                .as_ref()
+                .and_then(|perp| perp.net_position(config.venue.user_id)),
+        ));
+        strategy_config.venue_position = Some(Arc::clone(&venue_position));
+        let position_http = bootstrap.clone();
+        let user_id = config.venue.user_id;
+        let position_state = venue_position;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                match position_http.state(20).await {
+                    Ok(venue) => {
+                        let position = venue
+                            .perp
+                            .as_ref()
+                            .and_then(|perp| perp.net_position(user_id));
+                        if let Some(position) = position {
+                            let mut guard =
+                                position_state.lock().expect("venue position sync poisoned");
+                            if *guard != Some(position) {
+                                let previous = *guard;
+                                *guard = Some(position);
+                                log::info!(
+                                    "venue perp position sync: {} -> {position}",
+                                    previous.map_or_else(
+                                        || "unknown".to_string(),
+                                        |value| value.to_string()
+                                    )
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => log::debug!("venue perp position sync failed: {error}"),
+                }
+            }
+        });
     }
 
     let mut client_config = DemoClientConfig::new(
