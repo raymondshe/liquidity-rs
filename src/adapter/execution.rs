@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use nautilus_common::{
     clients::ExecutionClient,
     live::{runner::get_exec_event_sender, sender::EventSender},
@@ -15,7 +16,7 @@ use nautilus_common::{
         execution::{
             CancelAllOrders, CancelOrder, GenerateFillReports, GenerateOrderStatusReport,
             GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryAccount,
-            QueryOrder, SubmitOrder,
+            QueryOrder, SubmitOrder, SubmitOrderList,
         },
     },
 };
@@ -372,6 +373,149 @@ impl DemoExecutionClient {
         Ok(())
     }
 
+    async fn submit_order_list_task(
+        http: DemoHttpClient,
+        emitter: ExecutionEventEmitter,
+        state: SharedState,
+        contexts: Vec<OrderContext>,
+        write_lock: Option<PathBuf>,
+        write_queue: Arc<AsyncMutex<()>>,
+    ) -> Result<()> {
+        let reject_all = |reason: &str| {
+            for context in &contexts {
+                Self::reject_submit(&state, &emitter, context.client_order_id, reason);
+            }
+        };
+        let (_queue_guard, _lock) =
+            match Self::acquire_write_access(&write_queue, &write_lock).await {
+                Ok(access) => access,
+                Err(error) => {
+                    reject_all(&format!("venue write lock unavailable: {error}"));
+                    return Ok(());
+                }
+            };
+        let mut requests = Vec::with_capacity(contexts.len());
+        for context in &contexts {
+            let side = match order_side_name(context.order.order_side()) {
+                Ok(side) => side,
+                Err(error) => {
+                    reject_all(&format!("invalid order side: {error}"));
+                    return Ok(());
+                }
+            };
+            let tif = match time_in_force_name(context.order.time_in_force()) {
+                Ok(tif) => tif,
+                Err(error) => {
+                    reject_all(&format!("invalid time in force: {error}"));
+                    return Ok(());
+                }
+            };
+            requests.push(NewLimitOrder {
+                side: side.to_string(),
+                price: context.current_price.to_string(),
+                volume: context.current_quantity.to_string(),
+                client_order_id: context.client_order_id.to_string(),
+                tif: tif.to_string(),
+                post_only: context.order.is_post_only(),
+                maker_fee_rate: "0".to_string(),
+                taker_fee_rate: "0".to_string(),
+            });
+        }
+
+        let response = match http.place_batch(requests).await {
+            Ok(response) => response,
+            Err(VenueError::Api {
+                status, message, ..
+            }) if status.is_client_error() || is_risk_halt(&message) => {
+                reject_all(&message);
+                return Ok(());
+            }
+            Err(error) => {
+                let reason = format!("batch submit outcome unresolved: {error}");
+                log::warn!("ambiguous batch submit outcome: {error}; retrying");
+                reject_all(&reason);
+                return Ok(());
+            }
+        };
+        if response.results.len() != contexts.len() {
+            reject_all("batch submit response count mismatch");
+            return Ok(());
+        }
+
+        let mut pending = Vec::new();
+        for (context, result) in contexts.into_iter().zip(response.results) {
+            let client_order_id = context.client_order_id;
+            if let Some(reason) = result.rejection_reason() {
+                Self::reject_submit(&state, &emitter, client_order_id, &reason);
+                continue;
+            }
+            if let Some(sequence) = result.sequence {
+                Self::accept_order(&state, &emitter, client_order_id, sequence);
+                continue;
+            }
+            if let Some(intent_id) = result.intent_id {
+                if let Some(stored) = state
+                    .lock()
+                    .expect("execution state poisoned")
+                    .orders
+                    .get_mut(&client_order_id)
+                {
+                    stored.intent_id = Some(intent_id.clone());
+                }
+                pending.push((client_order_id, intent_id));
+            } else {
+                Self::reject_submit(
+                    &state,
+                    &emitter,
+                    client_order_id,
+                    "batch submit unresolved without an intent or engine sequence",
+                );
+            }
+        }
+
+        let waits = pending.into_iter().map(|(client_order_id, intent_id)| {
+            let http = &http;
+            async move {
+                let result = wait_for_intent(http, &intent_id, IntentOperation::Submit, None).await;
+                (client_order_id, intent_id, result)
+            }
+        });
+        for (client_order_id, intent_id, result) in join_all(waits).await {
+            match result {
+                Ok(intent)
+                    if matches!(
+                        intent.state.as_str(),
+                        "rejected" | "failed" | "error" | "unknown"
+                    ) || matches!(
+                        intent.submit.as_deref(),
+                        Some("rejected" | "failed" | "error")
+                    ) =>
+                {
+                    let reason = intent.submit.unwrap_or(intent.state);
+                    Self::reject_submit(&state, &emitter, client_order_id, &reason);
+                }
+                Ok(intent) => {
+                    if let Some(sequence) = intent.engine_sequence {
+                        Self::accept_order(&state, &emitter, client_order_id, sequence);
+                    } else {
+                        Self::reject_submit(
+                            &state,
+                            &emitter,
+                            client_order_id,
+                            "submit intent completed without an engine sequence",
+                        );
+                    }
+                }
+                Err(error) => {
+                    let reason = format!("submit intent {intent_id} unresolved: {error}");
+                    log::warn!("unable to poll batch submit intent {intent_id}: {error}");
+                    Self::reject_submit(&state, &emitter, client_order_id, &reason);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn cancel_order_task(
         http: DemoHttpClient,
@@ -710,6 +854,78 @@ impl ExecutionClient for DemoExecutionClient {
                 self.emitter.clone(),
                 Arc::clone(&self.state),
                 context,
+                write_lock,
+                write_queue,
+            ),
+        );
+        Ok(())
+    }
+
+    fn submit_order_list(&self, cmd: SubmitOrderList) -> Result<()> {
+        let mut contexts = Vec::with_capacity(cmd.order_list.client_order_ids.len());
+        for client_order_id in cmd.order_list.client_order_ids {
+            let order = self.core.get_order(&client_order_id)?;
+            if !self.config.trading_enabled {
+                self.emitter.emit_order_denied(
+                    &order,
+                    "trading is disabled; set MM_TRADING_ENABLED=true for the local demo",
+                );
+                continue;
+            }
+            if order.is_closed() {
+                continue;
+            }
+            if order.order_type() != OrderType::Limit {
+                self.emitter
+                    .emit_order_denied(&order, "only LIMIT orders are supported");
+                continue;
+            }
+            let Some(price) = order.price() else {
+                self.emitter
+                    .emit_order_denied(&order, "limit order has no price");
+                continue;
+            };
+            if order.trigger_price().is_some() {
+                self.emitter
+                    .emit_order_denied(&order, "trigger orders are not supported");
+                continue;
+            }
+            let context = OrderContext {
+                client_order_id,
+                order: order.clone(),
+                venue_order_id: None,
+                intent_id: None,
+                amend_intent_id: None,
+                current_price: price.as_decimal(),
+                current_quantity: order.quantity().as_decimal(),
+                filled_quantity: Decimal::ZERO,
+                accepted: false,
+                pending_amend: false,
+                amend_token: 0,
+                amend_base_sequence: None,
+                last_event_id: None,
+                updated_at: Instant::now(),
+            };
+            self.state
+                .lock()
+                .expect("execution state poisoned")
+                .orders
+                .insert(client_order_id, context.clone());
+            self.emitter.emit_order_submitted(&order);
+            contexts.push(context);
+        }
+        if contexts.is_empty() {
+            return Ok(());
+        }
+        let write_lock = self.write_lock.clone();
+        let write_queue = self.write_queue.clone();
+        self.spawn_task(
+            "submit_order_list",
+            Self::submit_order_list_task(
+                self.http.clone(),
+                self.emitter.clone(),
+                Arc::clone(&self.state),
+                contexts,
                 write_lock,
                 write_queue,
             ),

@@ -281,6 +281,17 @@ pub struct WriteResponse {
     pub message: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct PlaceBatchRequest {
+    pub orders: Vec<PlaceOrderRequest>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaceBatchOutcome {
+    pub results: Vec<WriteResponse>,
+    pub bind_error: Option<String>,
+}
+
 impl WriteResponse {
     pub fn is_pending(&self) -> bool {
         self.state

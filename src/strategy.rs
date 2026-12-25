@@ -16,7 +16,7 @@ use nautilus_model::{
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
+    orders::{Order, OrderAny},
     types::{Price, Quantity},
 };
 use nautilus_trading::{
@@ -53,6 +53,9 @@ pub struct SpotMarketMakerConfig {
     /// Nautilus portfolio can drift from the ledger after venue restarts or
     /// missed fills; quoting caps/skew should follow the authoritative venue.
     pub venue_position: Option<Arc<Mutex<Option<Decimal>>>>,
+    /// Submit missing quote levels in one Nautilus order list so spot targets
+    /// use the venue's `/orders/batch` path instead of serial single POSTs.
+    pub batch_placements: bool,
     /// Initial delay before retrying after a venue halt/rejection.
     pub recovery_initial_ms: u64,
     /// Maximum exponential recovery delay.
@@ -75,6 +78,7 @@ impl SpotMarketMakerConfig {
             depth_refresh_ms: 4_000,
             reference_price: None,
             venue_position: None,
+            batch_placements: false,
             recovery_initial_ms: 1_000,
             recovery_max_ms: 30_000,
         }
@@ -390,8 +394,36 @@ impl SpotMarketMaker {
             return Ok(());
         }
 
-        self.reconcile_side(OrderSide::Buy, &decision.bids, &instrument)?;
-        self.reconcile_side(OrderSide::Sell, &decision.asks, &instrument)?;
+        let mut pending = Vec::new();
+        self.reconcile_side(OrderSide::Buy, &decision.bids, &instrument, &mut pending)?;
+        self.reconcile_side(OrderSide::Sell, &decision.asks, &instrument, &mut pending)?;
+        self.submit_pending_orders(pending)
+    }
+
+    fn submit_pending_orders(
+        &mut self,
+        pending: Vec<(OrderSide, usize, OrderAny)>,
+    ) -> anyhow::Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if self.config.batch_placements && pending.len() > 1 {
+            let placements: Vec<(OrderSide, usize, ClientOrderId)> = pending
+                .iter()
+                .map(|(side, level, order)| (*side, *level, order.client_order_id()))
+                .collect();
+            let orders: Vec<OrderAny> = pending.into_iter().map(|(_, _, order)| order).collect();
+            self.submit_order_list(orders, None, None, None)?;
+            for (side, level, client_order_id) in placements {
+                self.set_active(side, level, Some(ActiveOrder { client_order_id }));
+            }
+            return Ok(());
+        }
+        for (side, level, order) in pending {
+            let client_order_id = order.client_order_id();
+            self.submit_order(order, None, None, None)?;
+            self.set_active(side, level, Some(ActiveOrder { client_order_id }));
+        }
         Ok(())
     }
 
@@ -432,9 +464,16 @@ impl SpotMarketMaker {
         side: OrderSide,
         targets: &[QuoteTarget],
         instrument: &InstrumentAny,
+        pending: &mut Vec<(OrderSide, usize, OrderAny)>,
     ) -> anyhow::Result<()> {
         for level in 0..self.levels() {
-            self.reconcile_level(side, level, targets.get(level).copied(), instrument)?;
+            self.reconcile_level(
+                side,
+                level,
+                targets.get(level).copied(),
+                instrument,
+                pending,
+            )?;
         }
         Ok(())
     }
@@ -445,9 +484,10 @@ impl SpotMarketMaker {
         level: usize,
         target: Option<QuoteTarget>,
         instrument: &InstrumentAny,
+        pending: &mut Vec<(OrderSide, usize, OrderAny)>,
     ) -> anyhow::Result<()> {
         let Some(current) = self.active(side, level) else {
-            return self.submit_level(side, level, target, instrument);
+            return self.stage_level(side, level, target, instrument, pending);
         };
 
         let state = {
@@ -466,7 +506,7 @@ impl SpotMarketMaker {
         let cached = match state {
             None | Some((true, _, _, _, _, _)) => {
                 self.set_active(side, level, None);
-                return self.submit_level(side, level, target, instrument);
+                return self.stage_level(side, level, target, instrument, pending);
             }
             Some((_, true, _, _, _, _)) | Some((_, _, true, _, _, _)) => return Ok(()),
             Some((false, false, false, price, quantity, filled)) => (price, quantity, filled),
@@ -511,12 +551,13 @@ impl SpotMarketMaker {
         Ok(())
     }
 
-    fn submit_level(
+    fn stage_level(
         &mut self,
         side: OrderSide,
         level: usize,
         target: Option<QuoteTarget>,
         instrument: &InstrumentAny,
+        pending: &mut Vec<(OrderSide, usize, OrderAny)>,
     ) -> anyhow::Result<()> {
         let Some(target) = target else {
             return Ok(());
@@ -540,9 +581,7 @@ impl SpotMarketMaker {
             None,
             None,
         );
-        let client_order_id = order.client_order_id();
-        self.submit_order(order, None, None, None)?;
-        self.set_active(side, level, Some(ActiveOrder { client_order_id }));
+        pending.push((side, level, order));
         Ok(())
     }
 

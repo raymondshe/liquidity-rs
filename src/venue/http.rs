@@ -6,7 +6,8 @@ use thiserror::Error;
 
 use super::model::{
     AmendOrderRequest, AssetsResponse, CancelOrderRequest, ErrorEnvelope, EventId, EventsResponse,
-    NewLimitOrder, OrderIntentResponse, PlaceOrderRequest, StateResponse, WriteResponse,
+    NewLimitOrder, OrderIntentResponse, PlaceBatchOutcome, PlaceBatchRequest, PlaceOrderRequest,
+    StateResponse, WriteResponse,
 };
 
 #[derive(Debug, Error)]
@@ -88,6 +89,55 @@ impl DemoHttpClient {
     pub async fn place_limit(&self, order: NewLimitOrder) -> Result<WriteResponse, VenueError> {
         let request = PlaceOrderRequest::new(self.target.clone(), self.user_id, order);
         self.post("/demo/api/orders", &request).await
+    }
+
+    /// Places a same-target ladder in one ledger/engine batch entry. The BFF
+    /// returns per-order results in request order; ledger-mode responses are
+    /// generally `pending_submit` intent IDs that the caller polls.
+    pub async fn place_batch(
+        &self,
+        orders: Vec<NewLimitOrder>,
+    ) -> Result<PlaceBatchOutcome, VenueError> {
+        let orders = orders
+            .into_iter()
+            .map(|order| PlaceOrderRequest::new(self.target.clone(), self.user_id, order))
+            .collect();
+        let request = PlaceBatchRequest { orders };
+        let response = self
+            .client
+            .post(format!("{}/demo/api/orders/batch", self.base_url))
+            .header("X-Demo-Action", "submit")
+            .json(&request)
+            .send()
+            .await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            let envelope = serde_json::from_slice::<ErrorEnvelope>(&bytes).ok();
+            return Err(VenueError::Api {
+                status,
+                kind: envelope.as_ref().and_then(|error| error.error.kind.clone()),
+                message: envelope
+                    .map(|error| error.error.message)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
+            });
+        }
+        // The BFF flattening repeats `intent_id` in each result. Deserializing
+        // through Value keeps the duplicate-key shape tolerated.
+        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let results = value
+            .get("results")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let results: Vec<WriteResponse> = serde_json::from_value(results)?;
+        let bind_error = value
+            .get("bind_error")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        Ok(PlaceBatchOutcome {
+            results,
+            bind_error,
+        })
     }
 
     pub async fn cancel(
@@ -197,5 +247,111 @@ impl DemoHttpClient {
             });
         }
         Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[test]
+    fn place_batch_parses_results_with_duplicate_intent_id() {
+        let body = r#"{
+            "schema_version": 3,
+            "target": "gbpusd",
+            "product": "spot",
+            "results": [
+                {
+                    "intent_id": "101",
+                    "schema_version": 3,
+                    "target": "gbpusd",
+                    "product": "spot",
+                    "sequence": null,
+                    "log_index": 0,
+                    "events": [],
+                    "events_truncated": false,
+                    "error": null,
+                    "intent_id": "101",
+                    "state": "pending_submit",
+                    "status": "PENDING_NEW"
+                }
+            ],
+            "bind_error": "intents are durable"
+        }"#;
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        let results: Vec<WriteResponse> =
+            serde_json::from_value(value.get("results").cloned().unwrap()).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].intent_id.as_deref(), Some("101"));
+        assert_eq!(results[0].state.as_deref(), Some("pending_submit"));
+    }
+
+    #[tokio::test]
+    async fn place_batch_posts_same_target_tickets_in_request_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 16_384];
+            let read = stream.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            server_requests.lock().unwrap().push(request);
+            let body = r#"{
+                "schema_version":3,
+                "target":"gbpusd",
+                "product":"spot",
+                "results":[
+                    {"intent_id":"11","sequence":101,"error":null,"state":"open","intent_id":"11"},
+                    {"intent_id":"22","sequence":102,"error":null,"state":"open","intent_id":"22"}
+                ]
+            }"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = DemoHttpClient::new(&format!("http://{addr}"), "gbpusd", 7).unwrap();
+        let ticket = |side: &str, price: &str, id: &str| NewLimitOrder {
+            side: side.to_string(),
+            price: price.to_string(),
+            volume: "1".to_string(),
+            client_order_id: id.to_string(),
+            tif: "GTC".to_string(),
+            post_only: true,
+            maker_fee_rate: "0".to_string(),
+            taker_fee_rate: "0".to_string(),
+        };
+        let outcome = client
+            .place_batch(vec![
+                ticket("Buy", "1.25000", "batch-1"),
+                ticket("Sell", "1.26000", "batch-2"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(outcome.results.len(), 2);
+        assert_eq!(outcome.results[0].sequence, Some(101));
+        assert_eq!(outcome.results[1].sequence, Some(102));
+        server.await.unwrap();
+        let requests = requests.lock().unwrap();
+        let request = requests.first().unwrap();
+        assert!(request.starts_with("POST /demo/api/orders/batch"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("x-demo-action: submit")
+        );
+        assert!(request.contains("\"client_order_id\":\"batch-1\""));
+        assert!(request.contains("\"client_order_id\":\"batch-2\""));
+        assert!(request.contains("\"target\":\"gbpusd\""));
     }
 }
