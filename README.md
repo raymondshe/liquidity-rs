@@ -13,7 +13,7 @@ The spot and perpetual bots use a custom out-of-tree Nautilus data/execution ada
 
 ![liquidity-rs system architecture](docs/architecture.svg)
 
-Spot and perpetual market makers share the NautilusTrader LiveNode runtime, while the options engine, delivery engine and trade simulator run in separate processes. All order traffic uses the venue BFF HTTP API; spot/perpetual market data arrives over `/md/ws`; delivery marks and books are read from `/api/v1/state`; and local venue writes are serialized per target by a file lease.
+Spot and perpetual market makers share the NautilusTrader LiveNode runtime, while the options engine, delivery engine and trade simulator run in separate processes. All order traffic uses the venue BFF HTTP API; spot/perpetual and delivery market data arrives over the public `/md/ws` WebSocket; account, order and fill updates arrive over the private user WebSocket (`/api/v1/private/stream` for desk products, `/private/stream?target=options&listenKey=…` for options); and local venue writes are serialized per target by a file lease. Private streams reconnect with cursor/sequence replay and exponential backoff; if a stream is unavailable or degraded, engines fall back to REST reconciliation (event polling, state/assets reads, and options overview/open-orders) and resynchronise from a snapshot when the stream recovers.
 
 ## Components
 
@@ -32,6 +32,7 @@ All four can run at the same time; they use separate logs and processes.
 - Instrument bootstrap: spot/perpetual from `/demo/api/state`; options discover contracts through `/eapi/v1/exchangeInfo` and `/options/v1/chain`.
 - Spot builds a `CurrencyPair`, perpetual builds a `CryptoPerpetual`; options are discovered per contract.
 - Spot/perpetual reconnecting Binance-style `/md/ws` market data with depth-sequence validation, quote ticks, trade ticks, and the perpetual `@markPrice@1s` stream.
+- Private WebSocket order/fill/asset updates for spot/perp and delivery, options `SNAPSHOT`/`OVERVIEW_PATCH` account+position+order updates, delivery public mark/book streams, automatic reconnect with cursor/sequence replay and exponential backoff, and REST fallback/reconciliation whenever a stream degrades.
 - Perpetual fair value follows the venue mark (15-second staleness bound); both sides are margined from quote collateral, so asks do not require base inventory.
 - Spot and perpetual multi-level post-only ladder (5 levels per side by default), with size growth, uneven level spacing, and a bounded random walk over sizes and gaps.
 - Options engine discovers every active QQQ chain from `/eapi/v1/exchangeInfo`, rotates automatically when an expiry settles, quotes one post-only bid/ask per trading contract while the global stress-margin/premium budget allows, and prioritises near-the-money strikes.
@@ -176,12 +177,12 @@ Coverage is budget-limited: the engine keeps a broad ATM-weighted subset rather 
 - A configurable **crossing buffer** (3 ticks by default) keeps a bid below the live best ask and an ask above the live best bid. It reads the contract's live book immediately before each place/amend; the chain `bid`/`ask` are theoretical, not the matching-engine book.
 - If an amend still returns `amend_would_cross`, the engine cancels the old order and re-places at the buffered price on the next cycle instead of retrying the same crossing amend.
 - Rejected orders already in the ledger are immutable history. The buffer stops new `amend_would_cross` rows; it cannot delete old ones.
-- Open orders are reconciled from the global options order feed every five cycles. Startup cancels all user options orders for a clean book.
+- Open orders, account collateral and positions come from the private options `SNAPSHOT`/`OVERVIEW_PATCH` stream; REST overview and open-order reconciliation remain the fallback when the stream is unavailable or during periodic reconciliation (every `OPTIONS_RECONCILE_EVERY` cycles). Startup cancels all user options orders for a clean book.
 - Delta hedging, portfolio/SPAN margin, and funding/PnL attribution are not implemented; the venue handles premium, settlement and margin.
 
 ## Delivery futures market maker
 
-The delivery engine discovers inverse coin-margined BTC/ETH quarterly targets from `/api/v1/backends`, reads each target's mark, book and user position from `/api/v1/state?target=…&user_id=…`, and quotes post-only orders through the shared `/api/v1/orders` API with `volume_unit:"base"` (integer contracts). Collateral and contract margin are denominated in the base coin.
+The delivery engine discovers inverse coin-margined BTC/ETH quarterly targets from `/api/v1/backends`, reads marks/books from the public `/md/ws` stream and account positions/order/fill updates from the private desk WebSocket (with periodic `/api/v1/state` reconciliation and immediate REST fallback if either stream degrades), and quotes post-only orders through the shared `/api/v1/orders` API with `volume_unit:"base"` (integer contracts). Collateral and contract margin are denominated in the base coin.
 
 ```shell
 DELIVERY_TRADING_ENABLED=true \
@@ -239,7 +240,8 @@ set +a
 | Variable | Default | Purpose |
 |---|---|---|
 | `DEMO_REST_URL` | `http://127.0.0.1:8080` | Demo REST root |
-| `DEMO_WS_URL` | `ws://127.0.0.1:8080/md/ws` | Binance-style market-data WebSocket |
+| `DEMO_WS_URL` | `ws://127.0.0.1:8080/md/ws` | Binance-style market-data WebSocket (the private stream root is derived from this URL and `DEMO_REST_URL`) |
+| `DELIVERY_WS_URL` | derived from `DELIVERY_REST_URL` + `/md/ws` | Optional public market-data WebSocket URL for delivery futures |
 | `DEMO_TARGET` | `gbpusd` | Spot/perp venue target |
 | `DEMO_USER_ID` | `1` | Local ledger user |
 | `MM_TRADING_ENABLED` | `false` | Spot/perp order submission |
@@ -433,7 +435,7 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 ## Layout
 
 - `src/adapter/` — Nautilus factories, instrument mapping, live data/execution clients, startup/orphan sweeps.
-- `src/venue/` — exact-decimal demo DTOs, REST client, WebSocket client, local book synchronization.
+- `src/venue/` — exact-decimal demo DTOs, REST client, public/private WebSocket clients, local book synchronization.
 - `src/quoting.rs` — deterministic spot/perp ladder construction, caps, and unit tests.
 - `src/reference.rs` — shared mark price for perpetual fair value, with a 15s staleness bound.
 - `src/strategy.rs` — Nautilus spot/perp strategy and order-lifecycle handling.

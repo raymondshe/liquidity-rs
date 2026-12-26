@@ -117,6 +117,17 @@ pub struct StatusOutcome {
 }
 
 #[derive(Clone, Debug)]
+pub struct BatchOrder {
+    pub side: DeliverySide,
+    pub price: Decimal,
+    pub volume: Decimal,
+    pub leverage: u32,
+    pub reduce_only: bool,
+    pub post_only: bool,
+    pub client_order_id: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct DeliveryClient {
     client: Client,
     base_url: String,
@@ -214,6 +225,59 @@ impl DeliveryClient {
             .await?;
         let value = Self::decode_value(response).await?;
         self.place_from_value(value, target).await
+    }
+
+    /// Submit a same-target group of post-only orders in one BFF batch. The
+    /// response preserves request order; per-item rejections are returned as
+    /// terminal outcomes instead of failing the whole batch.
+    pub async fn place_batch(
+        &self,
+        target: &str,
+        orders: &[BatchOrder],
+    ) -> Result<Vec<PlaceOutcome>, DeliveryError> {
+        let tickets: Vec<Value> = orders
+            .iter()
+            .map(|order| {
+                json!({
+                    "side": order.side.as_str(),
+                    "user_id": self.user_id,
+                    "target": target,
+                    "type": "Limit",
+                    "tif": "GTC",
+                    "price": order.price.normalize().to_string(),
+                    "volume": order.volume.normalize().to_string(),
+                    "volume_unit": "base",
+                    "post_only": order.post_only,
+                    "reduce_only": order.reduce_only,
+                    "leverage": order.leverage,
+                    "maker_fee_rate": "0",
+                    "taker_fee_rate": "0",
+                    "client_order_id": order.client_order_id,
+                    "wait_ms": self.wait_ms,
+                })
+            })
+            .collect();
+        let response = self
+            .client
+            .post(self.url("/api/v1/orders/batch"))
+            .header("X-Demo-Action", "submit")
+            .json(&json!({ "orders": tickets }))
+            .send()
+            .await?;
+        let value = Self::decode_value(response).await?;
+        let results = value
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if results.len() != orders.len() {
+            return Err(DeliveryError::Other(format!(
+                "batch place returned {} results for {} orders",
+                results.len(),
+                orders.len()
+            )));
+        }
+        Ok(results.iter().map(batch_place_outcome_from_value).collect())
     }
 
     async fn place_from_value(
@@ -627,6 +691,75 @@ impl DeliveryClient {
     }
 }
 
+fn batch_place_outcome_from_value(value: &Value) -> PlaceOutcome {
+    let error = value
+        .get("error")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let state = value
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let intent_id = value.get("intent_id").and_then(json_id);
+    let sequence = value
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .or_else(|| value.get("engine_sequence").and_then(Value::as_u64));
+    if error.is_some() || is_rejected(&state) {
+        return PlaceOutcome {
+            outcome: OrderStateOutcome::Terminal {
+                state: if state.is_empty() {
+                    "rejected".to_string()
+                } else {
+                    state
+                },
+            },
+            intent_id,
+            error,
+        };
+    }
+    if let Some(sequence) = sequence {
+        if is_terminal(&state) {
+            return PlaceOutcome {
+                outcome: OrderStateOutcome::Terminal { state },
+                intent_id,
+                error,
+            };
+        }
+        return PlaceOutcome {
+            outcome: OrderStateOutcome::Active { sequence, state },
+            intent_id,
+            error,
+        };
+    }
+    if let Some(intent_id) = intent_id {
+        return PlaceOutcome {
+            outcome: OrderStateOutcome::Pending {
+                intent_id: intent_id.clone(),
+                state: if state.is_empty() {
+                    "pending_submit".to_string()
+                } else {
+                    state
+                },
+            },
+            intent_id: Some(intent_id),
+            error,
+        };
+    }
+    PlaceOutcome {
+        outcome: OrderStateOutcome::Terminal {
+            state: if state.is_empty() {
+                "rejected".to_string()
+            } else {
+                state
+            },
+        },
+        intent_id: None,
+        error: error.or_else(|| Some("batch place returned no intent or sequence".to_string())),
+    }
+}
+
 fn json_id(value: &Value) -> Option<String> {
     value
         .as_str()
@@ -651,4 +784,43 @@ pub fn is_terminal(state: &str) -> bool {
 
 pub fn is_rejected(state: &str) -> bool {
     normalized_state(state) == "rejected"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_results_map_to_active_pending_and_rejected_outcomes() {
+        let active = batch_place_outcome_from_value(&json!({
+            "intent_id": "1",
+            "state": "open",
+            "sequence": 42,
+            "error": null
+        }));
+        assert!(matches!(
+            active.outcome,
+            OrderStateOutcome::Active { sequence: 42, .. }
+        ));
+
+        let pending = batch_place_outcome_from_value(&json!({
+            "intent_id": "2",
+            "state": "pending_submit",
+            "sequence": null,
+            "error": null
+        }));
+        assert!(matches!(pending.outcome, OrderStateOutcome::Pending { .. }));
+        assert_eq!(pending.intent_id.as_deref(), Some("2"));
+
+        let rejected = batch_place_outcome_from_value(&json!({
+            "intent_id": "",
+            "state": null,
+            "error": "insufficient collateral"
+        }));
+        assert!(matches!(
+            rejected.outcome,
+            OrderStateOutcome::Terminal { .. }
+        ));
+        assert_eq!(rejected.error.as_deref(), Some("insufficient collateral"));
+    }
 }

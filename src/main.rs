@@ -124,7 +124,7 @@ async fn main() -> Result<()> {
     strategy_config.requote_interval_ms = config.market_maker.requote_interval_ms;
     strategy_config.depth_size_jitter = config.market_maker.depth_size_jitter;
     strategy_config.depth_refresh_ms = config.market_maker.depth_refresh_ms;
-    strategy_config.batch_placements = !perpetual;
+    strategy_config.batch_placements = true;
     strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
     strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
     if perpetual {

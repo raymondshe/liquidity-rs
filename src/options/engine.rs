@@ -1,12 +1,17 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream};
 use rust_decimal::Decimal;
-use tokio::time::MissedTickBehavior;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::MissedTickBehavior,
+};
 
 use super::{
     client::{OptionsClient, is_not_trading, is_unknown_contract},
@@ -14,6 +19,10 @@ use super::{
         ChainRow, Contract, OptionSymbol, OrderView, OverviewResponse, PlaceTicket, Right, Side,
     },
     now_ms,
+};
+use crate::venue::private_ws::{
+    OptionsOverviewFields, OptionsPrivateEvent, SharedSeqCursor, StreamHealth,
+    run_options_private_stream, ws_root_from_url,
 };
 
 #[derive(Clone, Debug)]
@@ -219,6 +228,90 @@ enum ActionKind {
     Cancel,
 }
 
+#[derive(Clone, Debug, Default)]
+struct OptionsLiveCache {
+    has_snapshot: bool,
+    needs_resync: bool,
+    seq: u64,
+    available: Decimal,
+    held: Decimal,
+    positions: HashMap<u64, Decimal>,
+    orders: HashMap<String, OrderView>,
+    updated_at: Option<Instant>,
+}
+
+impl OptionsLiveCache {
+    fn apply_snapshot(&mut self, state: OptionsOverviewFields) {
+        if let Some(account) = state.account {
+            self.available = account.available.parse().unwrap_or(Decimal::ZERO);
+            self.held = account.held.parse().unwrap_or(Decimal::ZERO);
+        }
+        self.positions = state
+            .positions
+            .iter()
+            .map(|entry| {
+                (
+                    entry.position.contract,
+                    entry.position.size.parse().unwrap_or(Decimal::ZERO),
+                )
+            })
+            .collect();
+        self.orders = state
+            .orders
+            .into_iter()
+            .map(|entry| (entry.order.id.clone(), entry.order))
+            .collect();
+        self.seq = state.seq;
+        self.has_snapshot = true;
+        self.needs_resync = false;
+        self.updated_at = Some(Instant::now());
+    }
+
+    fn apply_patch(&mut self, patch: &crate::venue::private_ws::OptionsPatchFrame) {
+        if patch.seq > 0 && self.seq > 0 && patch.seq <= self.seq && self.has_snapshot {
+            return;
+        }
+        if let Some(account) = &patch.account {
+            self.available = account.available.parse().unwrap_or(Decimal::ZERO);
+            self.held = account.held.parse().unwrap_or(Decimal::ZERO);
+        }
+        if let Some(positions) = &patch.positions {
+            for entry in positions {
+                self.positions.insert(
+                    entry.position.contract,
+                    entry.position.size.parse().unwrap_or(Decimal::ZERO),
+                );
+            }
+        }
+        for contract in &patch.removed_positions {
+            self.positions.remove(contract);
+        }
+        if let Some(orders) = &patch.orders {
+            for entry in orders {
+                self.orders
+                    .insert(entry.order.id.clone(), entry.order.clone());
+            }
+        }
+        for removed in &patch.removed_orders {
+            self.orders.remove(removed);
+        }
+        self.orders.retain(|_, order| order.is_open());
+        if patch.seq > 0 {
+            self.seq = self.seq.max(patch.seq);
+        }
+        self.needs_resync = false;
+        self.updated_at = Some(Instant::now());
+    }
+
+    fn open_orders(&self) -> Vec<OrderView> {
+        self.orders
+            .values()
+            .filter(|order| order.is_open())
+            .cloned()
+            .collect()
+    }
+}
+
 struct Engine {
     config: OptionsConfig,
     client: OptionsClient,
@@ -234,6 +327,11 @@ struct Engine {
     startup_sweep_done: bool,
     pending_cancels: Vec<Action>,
     place_backoff: HashMap<(String, Side), PlaceBackoff>,
+    live: Arc<Mutex<OptionsLiveCache>>,
+    health: StreamHealth,
+    seq_cursor: SharedSeqCursor,
+    private_shutdown: Option<watch::Sender<bool>>,
+    private_tasks: Vec<JoinHandle<()>>,
 }
 
 impl Engine {
@@ -253,9 +351,175 @@ impl Engine {
             startup_sweep_done: false,
             pending_cancels: Vec::new(),
             place_backoff: HashMap::new(),
+            live: Arc::new(Mutex::new(OptionsLiveCache::default())),
+            health: StreamHealth::default(),
+            seq_cursor: SharedSeqCursor::new(0),
+            private_shutdown: None,
+            private_tasks: Vec::new(),
         }
     }
 
+    fn start_private_stream(&mut self) {
+        let ws_root = match ws_root_from_url(&self.config.rest_url) {
+            Ok(root) => root,
+            Err(error) => {
+                log::warn!("options private stream disabled (invalid REST URL): {error}");
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel(512);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker = tokio::spawn(run_options_private_stream(
+            self.config.rest_url.clone(),
+            ws_root,
+            self.config.user_id,
+            self.seq_cursor.clone(),
+            self.health.clone(),
+            sender,
+            shutdown_rx.clone(),
+        ));
+        let consumer = tokio::spawn(run_options_private_consumer(
+            receiver,
+            Arc::clone(&self.live),
+            self.seq_cursor.clone(),
+            shutdown_rx,
+        ));
+        self.private_shutdown = Some(shutdown_tx);
+        self.private_tasks = vec![worker, consumer];
+    }
+
+    fn stop_private_stream(&mut self) {
+        if let Some(shutdown) = self.private_shutdown.take() {
+            let _ = shutdown.send(true);
+        }
+        for task in self.private_tasks.drain(..) {
+            task.abort();
+        }
+        self.health = StreamHealth::default();
+    }
+
+    fn ensure_private_stream_health(&mut self) {
+        if self.private_shutdown.is_some()
+            && self.private_tasks.iter().any(|task| task.is_finished())
+        {
+            log::warn!("options private stream task ended unexpectedly; restarting");
+            self.stop_private_stream();
+            self.start_private_stream();
+        }
+    }
+
+    fn private_ready(&self) -> bool {
+        if !self.health.is_connected() {
+            return false;
+        }
+        let cache = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.has_snapshot && !cache.needs_resync
+    }
+
+    fn apply_private_overview(&mut self) -> bool {
+        if !self.private_ready() {
+            return false;
+        }
+        let (available, held, positions) = {
+            let cache = self
+                .live
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (cache.available, cache.held, cache.positions.clone())
+        };
+        self.available = available;
+        self.held = held;
+        for state in self.contracts.values_mut() {
+            state.position = positions
+                .get(&state.contract.contract_id)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+        }
+        true
+    }
+
+    fn private_open_orders(&self) -> Option<Vec<OrderView>> {
+        if !self.private_ready() {
+            return None;
+        }
+        let cache = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(cache.open_orders())
+    }
+}
+
+async fn run_options_private_consumer(
+    mut receiver: mpsc::Receiver<OptionsPrivateEvent>,
+    live: Arc<Mutex<OptionsLiveCache>>,
+    cursor: SharedSeqCursor,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_ok() && *shutdown.borrow() {
+                    return;
+                }
+            }
+            event = receiver.recv() => match event {
+                Some(OptionsPrivateEvent::Connected) => {
+                    let mut cache = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.needs_resync = true;
+                }
+                Some(OptionsPrivateEvent::Disconnected(reason)) => {
+                    let mut cache = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.needs_resync = true;
+                    log::warn!("options private updates degraded; using REST fallback: {reason}");
+                }
+                Some(OptionsPrivateEvent::Snapshot(state)) => {
+                    let mut cache = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let was_ready = cache.has_snapshot && !cache.needs_resync;
+                    cache.apply_snapshot(state);
+                    cursor.set(cache.seq);
+                    log::info!(
+                        "options private state {} seq={} orders={} positions={}",
+                        if was_ready { "updated" } else { "synced" },
+                        cache.seq,
+                        cache.orders.len(),
+                        cache.positions.len()
+                    );
+                }
+                Some(OptionsPrivateEvent::Patch(patch)) => {
+                    let mut cache = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.apply_patch(&patch);
+                    if cache.has_snapshot && !cache.needs_resync {
+                        cursor.set(cache.seq);
+                    }
+                }
+                Some(OptionsPrivateEvent::Resync { seq }) => {
+                    let mut cache = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.needs_resync = true;
+                    log::warn!(
+                        "options private stream resync requested at seq={seq}; waiting for snapshot"
+                    );
+                }
+                Some(OptionsPrivateEvent::ListenKeyExpired) => {
+                    let mut cache = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.needs_resync = true;
+                    log::info!("options private listen key expired; refreshing key and resyncing");
+                }
+                None => {
+                    let mut cache = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.needs_resync = true;
+                    log::warn!("options private stream ended; using REST fallback");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Engine {
     async fn startup(&mut self) -> Result<()> {
         log::info!(
             "options market maker: underlying={} expiry_mode={} allowlist={:?} max_expiries={} horizon_days={} cutoff_secs={} trading_enabled={} order_size={} max_position={}",
@@ -288,7 +552,7 @@ impl Engine {
                 ),
             }
         }
-        self.refresh_overview().await;
+        self.sync_overview().await;
         self.refresh_underlying().await;
         if self.config.trading_enabled {
             self.startup_sweep_done = self.sweep_open_orders().await;
@@ -297,7 +561,7 @@ impl Engine {
             // still publishing the cancelled quotes.
             tokio::time::sleep(Duration::from_secs(3)).await;
             self.refresh_contracts().await?;
-            self.refresh_overview().await;
+            self.sync_overview().await;
             self.refresh_underlying().await;
         }
         self.log_summary(0);
@@ -314,17 +578,25 @@ impl Engine {
     }
 
     async fn run(mut self) -> Result<()> {
-        self.startup().await?;
+        self.start_private_stream();
+        if let Err(error) = self.startup().await {
+            self.stop_private_stream();
+            return Err(error);
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(self.config.refresh_ms));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
+                _ = &mut shutdown => {
                     log::info!("options market maker stopping");
                     self.shutdown().await;
+                    self.stop_private_stream();
                     return Ok(());
                 }
                 _ = tick.tick() => {
+                    self.ensure_private_stream_health();
                     self.cycles += 1;
                     if let Err(error) = self.step().await {
                         log::warn!("options cycle failed: {error:#}");
@@ -340,9 +612,9 @@ impl Engine {
         if self.config.trading_enabled && !self.startup_sweep_done {
             self.startup_sweep_done = self.sweep_open_orders().await;
         }
-        self.refresh_overview().await;
+        self.sync_overview().await;
         self.refresh_underlying().await;
-        if self.cycles.is_multiple_of(self.config.reconcile_every) {
+        if self.private_ready() || self.cycles.is_multiple_of(self.config.reconcile_every) {
             self.reconcile_all().await;
         }
         let actions = if self.config.trading_enabled && !self.startup_sweep_done {
@@ -630,11 +902,15 @@ impl Engine {
         if self.closing_contracts.is_empty() && !periodic_scan {
             return;
         }
-        let open = match self.client.all_open_orders(&self.config.underlying).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("unable to verify expiring options orders: {error}");
-                return;
+        let open = if self.private_ready() {
+            self.private_open_orders().unwrap_or_default()
+        } else {
+            match self.client.all_open_orders(&self.config.underlying).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    log::warn!("unable to verify expiring options orders: {error}");
+                    return;
+                }
             }
         };
         let active_ids: HashSet<u64> = self
@@ -873,6 +1149,13 @@ impl Engine {
             .map(|state| state.contract.symbol.clone())
     }
 
+    async fn sync_overview(&mut self) {
+        let used_private = self.apply_private_overview();
+        if !used_private || self.cycles.is_multiple_of(self.config.reconcile_every) {
+            self.refresh_overview().await;
+        }
+    }
+
     async fn refresh_overview(&mut self) {
         for attempt in 0..2 {
             let Some(symbol) = self.overview_symbol.clone() else {
@@ -961,11 +1244,15 @@ impl Engine {
         if self.contracts.is_empty() {
             return;
         }
-        let orders = match self.client.all_open_orders(&self.config.underlying).await {
-            Ok(orders) => orders,
-            Err(error) => {
-                log::debug!("unable to reconcile options orders: {error}");
-                return;
+        let orders = if let Some(orders) = self.private_open_orders() {
+            orders
+        } else {
+            match self.client.all_open_orders(&self.config.underlying).await {
+                Ok(orders) => orders,
+                Err(error) => {
+                    log::debug!("unable to reconcile options orders: {error}");
+                    return;
+                }
             }
         };
         let open: HashMap<String, OrderView> = orders
@@ -1183,16 +1470,163 @@ impl Engine {
     }
 
     async fn execute_actions(&self, actions: Vec<Action>) -> Vec<ActionResult> {
-        let client = self.client.clone();
-        let config = self.config.clone();
-        stream::iter(actions.into_iter().map(move |action| {
-            let client = client.clone();
-            let config = config.clone();
-            async move { execute_action(&client, &config, action).await }
-        }))
-        .buffer_unordered(8)
-        .collect()
-        .await
+        let mut results: Vec<Option<ActionResult>> = (0..actions.len()).map(|_| None).collect();
+        let mut places = Vec::new();
+        let mut others = Vec::new();
+        for (index, action) in actions.into_iter().enumerate() {
+            match action {
+                Action::Place {
+                    symbol,
+                    side,
+                    price,
+                } => places.push((index, symbol, side, price)),
+                other => others.push((index, other)),
+            }
+        }
+
+        if !places.is_empty() {
+            let client = self.client.clone();
+            let config = self.config.clone();
+            let prepared: Vec<_> = stream::iter(places.into_iter().map(
+                move |(index, symbol, side, desired)| {
+                    let client = client.clone();
+                    let config = config.clone();
+                    async move {
+                        let safe = live_safe_price(&client, &config, &symbol, side, desired).await;
+                        (index, symbol, side, safe)
+                    }
+                },
+            ))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+            let mut tickets = Vec::new();
+            let mut ticket_meta = Vec::new();
+            for (index, symbol, side, safe) in prepared {
+                match safe {
+                    Some(price) => {
+                        tickets.push(PlaceTicket {
+                            user_id: self.config.user_id,
+                            target: symbol.clone(),
+                            symbol: symbol.clone(),
+                            side: side.as_str().to_string(),
+                            price: price.to_string(),
+                            volume: self.config.order_size.to_string(),
+                            margin_mode: Some("margin".to_string()),
+                            leverage: Some(self.config.leverage),
+                            tif: "GTC".to_string(),
+                            post_only: true,
+                            client_order_id: format!(
+                                "opt-mm-{}-{}-{}-{}",
+                                symbol.to_ascii_lowercase(),
+                                side.as_str().to_ascii_lowercase(),
+                                now_ms(),
+                                index
+                            ),
+                            wait_ms: 500,
+                        });
+                        ticket_meta.push((index, symbol, side, price));
+                    }
+                    None => {
+                        results[index] = Some(ActionResult {
+                            symbol,
+                            side,
+                            kind: ActionKind::Place,
+                            order_id: None,
+                            price: None,
+                            error: Some("no safe live price".to_string()),
+                            not_trading: false,
+                        });
+                    }
+                }
+            }
+
+            if !tickets.is_empty() {
+                match self.client.place_batch(&tickets).await {
+                    Ok(items) if items.len() == ticket_meta.len() => {
+                        for ((index, symbol, side, price), item) in
+                            ticket_meta.into_iter().zip(items)
+                        {
+                            results[index] = Some(match item {
+                                Ok(response) => ActionResult {
+                                    symbol,
+                                    side,
+                                    kind: ActionKind::Place,
+                                    order_id: Some(response.order_id),
+                                    price: Some(price),
+                                    error: None,
+                                    not_trading: false,
+                                },
+                                Err(error) => ActionResult {
+                                    symbol,
+                                    side,
+                                    kind: ActionKind::Place,
+                                    order_id: None,
+                                    price: Some(price),
+                                    error: Some(error.to_string()),
+                                    not_trading: is_not_trading(&error),
+                                },
+                            });
+                        }
+                    }
+                    Ok(items) => {
+                        let message = format!(
+                            "options batch returned {} results for {} tickets",
+                            items.len(),
+                            ticket_meta.len()
+                        );
+                        for (index, symbol, side, price) in ticket_meta {
+                            results[index] = Some(ActionResult {
+                                symbol,
+                                side,
+                                kind: ActionKind::Place,
+                                order_id: None,
+                                price: Some(price),
+                                error: Some(message.clone()),
+                                not_trading: false,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        let not_trading = is_not_trading(&error);
+                        for (index, symbol, side, price) in ticket_meta {
+                            results[index] = Some(ActionResult {
+                                symbol,
+                                side,
+                                kind: ActionKind::Place,
+                                order_id: None,
+                                price: Some(price),
+                                error: Some(message.clone()),
+                                not_trading,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !others.is_empty() {
+            let client = self.client.clone();
+            let config = self.config.clone();
+            let executed: Vec<(usize, ActionResult)> =
+                stream::iter(others.into_iter().map(move |(index, action)| {
+                    let client = client.clone();
+                    let config = config.clone();
+                    async move { (index, execute_action(&client, &config, action).await) }
+                }))
+                .buffer_unordered(8)
+                .collect()
+                .await;
+            for (index, result) in executed {
+                results[index] = Some(result);
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| result.expect("every action must produce a result"))
+            .collect()
     }
 
     fn apply_results(&mut self, results: Vec<ActionResult>) {
@@ -1784,6 +2218,23 @@ fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
             _ => bail!("invalid {name}; expected true/false"),
         },
         Err(_) => Ok(default),
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -2487,5 +2938,71 @@ mod tests {
             message: "unknown options target".into(),
         };
         assert!(!is_unknown_contract(&transient));
+    }
+
+    #[test]
+    fn private_option_snapshot_and_patches_update_live_cache() {
+        let snapshot: crate::venue::private_ws::OptionsSnapshotFrame =
+            serde_json::from_value(serde_json::json!({
+                "e": "SNAPSHOT",
+                "E": 1,
+                "user": 3,
+                "account": {"available": "1000", "held": "50", "seq": 10},
+                "orders": [{
+                    "client_order_id": "cid-1",
+                    "amend": null,
+                    "cancel": null,
+                    "order": {
+                        "id": "101",
+                        "contract": 5,
+                        "state": "Open",
+                        "side": "Buy",
+                        "price": "1.25",
+                        "volume": "1"
+                    }
+                }],
+                "positions": [{
+                    "position": {"contract": 5, "size": "2", "entry_price": "1.1"}
+                }],
+                "seq": 10
+            }))
+            .unwrap();
+        let mut cache = OptionsLiveCache::default();
+        cache.apply_snapshot(snapshot.overview);
+        assert!(cache.has_snapshot);
+        assert!(!cache.needs_resync);
+        assert_eq!(cache.seq, 10);
+        assert_eq!(cache.available, dec!(1000));
+        assert_eq!(cache.held, dec!(50));
+        assert_eq!(cache.positions.get(&5), Some(&dec!(2)));
+        assert_eq!(cache.open_orders().len(), 1);
+
+        let patch: crate::venue::private_ws::OptionsPatchFrame =
+            serde_json::from_value(serde_json::json!({
+                "e": "OVERVIEW_PATCH",
+                "seq": 11,
+                "account": {"available": "900", "held": "150", "seq": 11},
+                "orders": [
+                    {"order": {"id": "102", "contract": 6, "state": "Open", "side": "Sell", "price": "2", "volume": "1"}},
+                    {"order": {"id": "101", "contract": 5, "state": "Canceled", "side": "Buy", "price": "1.25", "volume": "1"}}
+                ],
+                "positions": [{"position": {"contract": 6, "size": "-1", "entry_price": "2"}}],
+                "removedPositions": [5]
+            }))
+            .unwrap();
+        cache.apply_patch(&patch);
+        assert_eq!(cache.seq, 11);
+        assert_eq!(cache.available, dec!(900));
+        assert_eq!(cache.held, dec!(150));
+        assert_eq!(cache.positions.get(&5), None);
+        assert_eq!(cache.positions.get(&6), Some(&dec!(-1)));
+        let open = cache.open_orders();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, "102");
+
+        // Duplicate/stale replay does not overwrite newer state.
+        cache.apply_patch(&patch);
+        assert_eq!(cache.available, dec!(900));
+        assert_eq!(cache.open_orders()[0].id, "102");
     }
 }

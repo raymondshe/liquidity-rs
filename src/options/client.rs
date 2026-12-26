@@ -229,6 +229,84 @@ impl OptionsClient {
         self.post_json("/options/v1/orders", ticket).await
     }
 
+    /// Submit a batch of option tickets (possibly across different contracts)
+    /// in one HTTP request. Per-item errors are returned in request order.
+    pub async fn place_batch(
+        &self,
+        tickets: &[PlaceTicket],
+    ) -> Result<Vec<Result<PlaceResponse, OptionsError>>, OptionsError> {
+        let response = self
+            .client
+            .post(format!("{}/options/v1/orders/batch", self.base_url))
+            .json(&serde_json::json!({ "orders": tickets }))
+            .header("X-Demo-Action", "submit")
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            return Err(api_error(status, text));
+        }
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let results = value
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if results.len() != tickets.len() {
+            return Err(OptionsError::Api {
+                status: status.as_u16(),
+                message: format!(
+                    "options batch returned {} results for {} tickets",
+                    results.len(),
+                    tickets.len()
+                ),
+            });
+        }
+        Ok(results
+            .into_iter()
+            .map(|item| {
+                if let Some(message) = item
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                {
+                    return Err(OptionsError::Api {
+                        status: 400,
+                        message,
+                    });
+                }
+                let order_id = item
+                    .get("intent_id")
+                    .and_then(|value| {
+                        value
+                            .as_str()
+                            .map(ToOwned::to_owned)
+                            .or_else(|| value.as_u64().map(|id| id.to_string()))
+                    })
+                    .unwrap_or_default();
+                let state = item
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("pending_submit")
+                    .to_string();
+                let engine_sequence = item.get("sequence").and_then(serde_json::Value::as_u64);
+                if order_id.is_empty() {
+                    return Err(OptionsError::Api {
+                        status: 400,
+                        message: format!("options batch item missing intent id (state={state})"),
+                    });
+                }
+                Ok(PlaceResponse {
+                    order_id,
+                    state,
+                    bound: engine_sequence.is_some(),
+                    engine_sequence,
+                })
+            })
+            .collect())
+    }
+
     pub async fn cancel(&self, order_id: &str, symbol: &str) -> Result<CancelView, OptionsError> {
         let url = format!(
             "{}/options/v1/orders/{}?symbol={}",
@@ -474,5 +552,76 @@ mod tests {
         assert!(requests[1].contains("before=10"));
         assert!(!requests[1].contains("symbol="));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn place_batch_posts_all_tickets_and_parses_item_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 16_384];
+            let read = stream.read(&mut buffer).await.unwrap();
+            server_requests
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let body = r#"{
+                "schema_version":3,
+                "target":"",
+                "product":"options",
+                "results":[
+                    {"intent_id":"11","sequence":101,"error":null,"state":"open","intent_id":"11"},
+                    {"intent_id":"22","sequence":null,"error":"contract_not_trading","state":"rejected","intent_id":"22"}
+                ]
+            }"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = OptionsClient::new(&format!("http://{addr}"), 3).unwrap();
+        let ticket = |symbol: &str, id: &str| PlaceTicket {
+            user_id: 3,
+            target: symbol.to_string(),
+            symbol: symbol.to_string(),
+            side: "Buy".to_string(),
+            price: "1.00".to_string(),
+            volume: "1".to_string(),
+            margin_mode: Some("margin".to_string()),
+            leverage: Some(5),
+            tif: "GTC".to_string(),
+            post_only: true,
+            client_order_id: id.to_string(),
+            wait_ms: 500,
+        };
+        let results = client
+            .place_batch(&[
+                ticket("QQQ-270212-650-C", "opt-1"),
+                ticket("QQQ-270212-650-P", "opt-2"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        let first = results[0].as_ref().unwrap();
+        assert_eq!(first.order_id, "11");
+        assert_eq!(first.engine_sequence, Some(101));
+        assert!(results[1].is_err());
+        assert!(
+            results[1]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("contract_not_trading")
+        );
+        server.await.unwrap();
+        let requests = requests.lock().unwrap();
+        let request = requests.first().unwrap();
+        assert!(request.starts_with("POST /options/v1/orders/batch"));
+        assert!(request.contains("\"client_order_id\":\"opt-1\""));
+        assert!(request.contains("\"client_order_id\":\"opt-2\""));
     }
 }

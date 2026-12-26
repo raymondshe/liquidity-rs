@@ -32,7 +32,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use tokio::{
-    sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch},
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -41,14 +41,23 @@ use crate::{
     venue::{
         http::{DemoHttpClient, VenueError},
         model::{
-            AssetsResponse, DeskOrder, EventId, MatchEvent, NewLimitOrder, OrderIntentResponse,
-            StateResponse,
+            AssetsResponse, DeskOrder, EventId, EventsResponse, MatchEvent, NewLimitOrder,
+            OrderIntentResponse, StateResponse,
+        },
+        private_ws::{
+            DeskPrivateEvent, SharedEventCursor, StreamHealth, run_desk_private_stream,
+            ws_root_from_url,
         },
     },
     venue_write_lock::{VenueWriteLock, default_venue_lock_path},
 };
 
 const VENUE_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+const EVENT_POLL_FALLBACK_MS: u64 = 250;
+const EVENT_RECONCILE_MS: u64 = 1_000;
+const ACCOUNT_RECONCILE_MS: u64 = 10_000;
+const DISCONNECTED_ACCOUNT_RECONCILE_MS: u64 = 1_000;
+const ORPHAN_SWEEP_MS: u64 = 30_000;
 
 type SharedState = Arc<Mutex<ExecutionState>>;
 
@@ -77,7 +86,7 @@ struct ExecutionState {
     /// Engine sequences confirmed by an `amended` venue event.
     applied_amends: HashSet<u64>,
     next_amend_token: u64,
-    cursor: Option<EventId>,
+    cursor: SharedEventCursor,
     last_account_json: Option<String>,
     base_currency: Option<Currency>,
     quote_currency: Option<Currency>,
@@ -107,6 +116,7 @@ pub struct DemoExecutionClient {
     write_queue: Arc<AsyncMutex<()>>,
     shutdown: Option<watch::Sender<bool>>,
     poll_task: Option<JoinHandle<()>>,
+    stream_task: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for DemoExecutionClient {
@@ -147,6 +157,7 @@ impl DemoExecutionClient {
             write_queue: Arc::new(AsyncMutex::new(())),
             shutdown: None,
             poll_task: None,
+            stream_task: None,
         })
     }
 
@@ -186,6 +197,9 @@ impl DemoExecutionClient {
         if let Some(task) = self.poll_task.take() {
             task.abort();
         }
+        if let Some(task) = self.stream_task.take() {
+            task.abort();
+        }
         self.core.set_disconnected();
     }
 
@@ -195,14 +209,22 @@ impl DemoExecutionClient {
         state: SharedState,
     ) -> Result<()> {
         let assets = http.assets().await?;
-        let fingerprint = serde_json::to_string(&assets)?;
+        Self::apply_assets(&emitter, &state, &assets)
+    }
+
+    fn apply_assets(
+        emitter: &ExecutionEventEmitter,
+        state: &SharedState,
+        assets: &AssetsResponse,
+    ) -> Result<()> {
+        let fingerprint = serde_json::to_string(assets)?;
         {
             let state = state.lock().expect("execution state poisoned");
             if state.last_account_json.as_deref() == Some(fingerprint.as_str()) {
                 return Ok(());
             }
         }
-        let balances = account_balances(&assets)?;
+        let balances = account_balances(assets)?;
         if balances.is_empty() {
             log::warn!("matchengine returned no account balances");
         }
@@ -740,7 +762,7 @@ impl ExecutionClient for DemoExecutionClient {
     fn reset(&mut self) -> Result<()> {
         self.stop_tasks();
         let mut state = self.state.lock().expect("execution state poisoned");
-        state.cursor = None;
+        state.cursor.set(None);
         state.state_cache = None;
         state.query_order_failures = 0;
         state.query_order_backoff_until = None;
@@ -774,14 +796,33 @@ impl ExecutionClient for DemoExecutionClient {
         }
 
         let events = self.http.events(None, 1).await?;
-        self.state.lock().expect("execution state poisoned").cursor = events.last_event_id;
+        let cursor = self
+            .state
+            .lock()
+            .expect("execution state poisoned")
+            .cursor
+            .clone();
+        cursor.set(events.last_event_id);
 
+        let ws_root = ws_root_from_url(&self.config.venue.ws_url)
+            .or_else(|_| ws_root_from_url(&self.config.venue.rest_url))?;
+        let (event_tx, event_rx) = mpsc::channel(1024);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        self.stream_task = Some(tokio::spawn(run_desk_private_stream(
+            ws_root,
+            self.config.venue.target.clone(),
+            self.config.venue.user_id,
+            cursor,
+            StreamHealth::default(),
+            event_tx,
+            shutdown_rx.clone(),
+        )));
         self.poll_task = Some(tokio::spawn(poll_execution_state(
             self.http.clone(),
             self.emitter.clone(),
             Arc::clone(&self.state),
             self.config.trading_enabled,
+            event_rx,
             shutdown_rx,
         )));
         self.shutdown = Some(shutdown_tx);
@@ -1932,7 +1973,7 @@ async fn wait_for_intent(
         if remaining.is_zero() {
             bail!("intent {intent_id} did not complete within 5 seconds");
         }
-        tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+        tokio::time::sleep(Duration::from_millis(2).min(remaining)).await;
     }
 }
 
@@ -1947,7 +1988,7 @@ async fn wait_for_amend_event(state: &SharedState, sequence: u64, timeout: Durat
         {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     false
 }
@@ -1985,7 +2026,7 @@ async fn resolve_venue_sequence(
                 return Some(newest);
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     None
 }
@@ -1995,14 +2036,14 @@ async fn poll_execution_state(
     emitter: ExecutionEventEmitter,
     state: SharedState,
     sweep_orphans: bool,
+    mut private_events: mpsc::Receiver<DeskPrivateEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut event_interval = tokio::time::interval(Duration::from_millis(250));
-    let mut account_interval = tokio::time::interval(Duration::from_secs(1));
-    let mut orphan_interval = tokio::time::interval(Duration::from_secs(30));
-    event_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    account_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    orphan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut event_deadline = tokio::time::Instant::now();
+    let mut account_deadline =
+        tokio::time::Instant::now() + Duration::from_millis(DISCONNECTED_ACCOUNT_RECONCILE_MS);
+    let mut orphan_deadline = tokio::time::Instant::now() + Duration::from_millis(ORPHAN_SWEEP_MS);
+    let mut ws_connected = false;
     let mut event_failures = 0u64;
     let mut account_failures = 0u64;
 
@@ -2013,12 +2054,84 @@ async fn poll_execution_state(
                     return;
                 }
             }
-            _ = orphan_interval.tick(), if sweep_orphans => {
-                if let Err(error) = sweep_untracked_orders(http.clone(), &emitter, Arc::clone(&state)).await {
-                    log::debug!("orphan sweep failed: {error}");
+            event = private_events.recv() => {
+                match event {
+                    Some(DeskPrivateEvent::Connected) => {
+                        ws_connected = true;
+                        event_deadline = tokio::time::Instant::now() + Duration::from_millis(EVENT_RECONCILE_MS);
+                        account_deadline = tokio::time::Instant::now() + Duration::from_millis(ACCOUNT_RECONCILE_MS);
+                    }
+                    Some(DeskPrivateEvent::Disconnected(reason)) => {
+                        if ws_connected {
+                            log::warn!("private updates degraded; falling back to REST polling: {reason}");
+                        }
+                        ws_connected = false;
+                        event_deadline = tokio::time::Instant::now();
+                        account_deadline = tokio::time::Instant::now();
+                    }
+                    Some(DeskPrivateEvent::Assets(assets)) => {
+                        if let Err(error) = DemoExecutionClient::apply_assets(&emitter, &state, &assets) {
+                            log::warn!("failed to apply private account update: {error:#}");
+                        }
+                    }
+                    Some(DeskPrivateEvent::Events(page)) => {
+                        process_event_page(&emitter, &state, &page);
+                    }
+                    Some(DeskPrivateEvent::Resync { reason }) => {
+                        log::warn!("private stream requested resync ({reason}); reconciling over REST");
+                        if reason == "trimmed" {
+                            event_deadline = tokio::time::Instant::now();
+                            orphan_deadline = tokio::time::Instant::now();
+                        }
+                    }
+                    Some(DeskPrivateEvent::AccountUpdate(_)) | Some(DeskPrivateEvent::OrderUpdate(_)) => {
+                        // The user-scoped events page carries the complete
+                        // event fields and arrives in the same batch; keep the
+                        // normalized frames for engines that need them (delivery).
+                    }
+                    None => {
+                        log::warn!("private event stream ended; continuing with REST fallback");
+                        ws_connected = false;
+                        event_deadline = tokio::time::Instant::now();
+                        account_deadline = tokio::time::Instant::now();
+                    }
                 }
             }
-            _ = account_interval.tick() => {
+            _ = tokio::time::sleep_until(event_deadline) => {
+                match catch_up_events(&http, &emitter, &state).await {
+                    Ok(has_more) => {
+                        if event_failures > 0 {
+                            log::info!("event sync recovered after {event_failures} failures");
+                            event_failures = 0;
+                        }
+                        let delay = if has_more {
+                            Duration::from_millis(20)
+                        } else if ws_connected {
+                            Duration::from_millis(EVENT_RECONCILE_MS)
+                        } else {
+                            Duration::from_millis(EVENT_POLL_FALLBACK_MS)
+                        };
+                        event_deadline = tokio::time::Instant::now() + delay;
+                    }
+                    Err(error) => {
+                        event_failures += 1;
+                        if event_failures == 1 || event_failures.is_multiple_of(40) {
+                            log::warn!(
+                                "event sync failed ({event_failures} consecutive): {error}"
+                            );
+                        } else {
+                            log::debug!("event sync failed: {error}");
+                        }
+                        let delay = if ws_connected {
+                            Duration::from_millis(EVENT_RECONCILE_MS)
+                        } else {
+                            Duration::from_millis(EVENT_POLL_FALLBACK_MS)
+                        };
+                        event_deadline = tokio::time::Instant::now() + delay;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(account_deadline) => {
                 if let Err(error) = DemoExecutionClient::refresh_account(
                     http.clone(),
                     emitter.clone(),
@@ -2029,52 +2142,77 @@ async fn poll_execution_state(
                     account_failures += 1;
                     if account_failures == 1 || account_failures.is_multiple_of(30) {
                         log::warn!(
-                            "account refresh failed ({account_failures} consecutive): {error}"
+                            "account sync failed ({account_failures} consecutive): {error}"
                         );
                     } else {
-                        log::debug!("account refresh failed: {error}");
+                        log::debug!("account sync failed: {error}");
                     }
                 } else if account_failures > 0 {
-                    log::info!("account refresh recovered after {account_failures} failures");
+                    log::info!("account sync recovered after {account_failures} failures");
                     account_failures = 0;
                 }
+                let delay = if ws_connected {
+                    ACCOUNT_RECONCILE_MS
+                } else {
+                    DISCONNECTED_ACCOUNT_RECONCILE_MS
+                };
+                account_deadline = tokio::time::Instant::now() + Duration::from_millis(delay);
             }
-            _ = event_interval.tick() => {
-                let cursor = state.lock().expect("execution state poisoned").cursor;
-                match http.events(cursor, 500).await {
-                    Ok(response) => {
-                        if event_failures > 0 {
-                            log::info!(
-                                "event polling recovered after {event_failures} failures"
-                            );
-                            event_failures = 0;
-                        }
-                        if let Some(oldest) = response.oldest_event_id
-                            && cursor.is_some_and(|cursor| oldest > cursor)
-                        {
-                            log::warn!("event retention advanced past cursor; replaying retained events");
-                        }
-                        for event in response.events {
-                            process_match_event(&emitter, &state, event);
-                        }
-                        if let Some(next) = response.next_after {
-                            state.lock().expect("execution state poisoned").cursor = Some(next);
-                        }
-                    }
-                    Err(error) => {
-                        event_failures += 1;
-                        if event_failures == 1 || event_failures.is_multiple_of(40) {
-                            log::warn!(
-                                "event polling failed ({event_failures} consecutive): {error}"
-                            );
-                        } else {
-                            log::debug!("event polling failed: {error}");
-                        }
-                    }
+            _ = tokio::time::sleep_until(orphan_deadline), if sweep_orphans => {
+                if let Err(error) = sweep_untracked_orders(http.clone(), &emitter, Arc::clone(&state)).await {
+                    log::debug!("orphan sweep failed: {error}");
                 }
+                orphan_deadline = tokio::time::Instant::now() + Duration::from_millis(ORPHAN_SWEEP_MS);
             }
         }
     }
+}
+
+fn process_event_page(
+    emitter: &ExecutionEventEmitter,
+    state: &SharedState,
+    page: &EventsResponse,
+) -> usize {
+    let current = state.lock().expect("execution state poisoned").cursor.get();
+    let mut processed = 0usize;
+    for event in &page.events {
+        if let (Some(event_id), Some(cursor)) = (event.event_id, current)
+            && event_id <= cursor
+        {
+            continue;
+        }
+        process_match_event(emitter, state, event.clone());
+        processed += 1;
+    }
+    let next = page
+        .next_after
+        .or_else(|| page.events.last().and_then(|event| event.event_id))
+        .or(page.last_event_id);
+    if let Some(next) = next {
+        let state = state.lock().expect("execution state poisoned");
+        let should_advance = state.cursor.get().is_none_or(|current| next > current);
+        if should_advance {
+            state.cursor.set(Some(next));
+        }
+    }
+    if let Some(oldest) = page.oldest_event_id
+        && current.is_some_and(|cursor| oldest > cursor)
+    {
+        log::warn!("event retention advanced past cursor; replaying retained events");
+    }
+    processed
+}
+
+async fn catch_up_events(
+    http: &DemoHttpClient,
+    emitter: &ExecutionEventEmitter,
+    state: &SharedState,
+) -> Result<bool, VenueError> {
+    let cursor = state.lock().expect("execution state poisoned").cursor.get();
+    let response = http.events(cursor, 500).await?;
+    let has_more = response.has_more;
+    process_event_page(emitter, state, &response);
+    Ok(has_more)
 }
 
 async fn sweep_untracked_orders(
@@ -3125,5 +3263,59 @@ mod tests {
         }
         assert!(!state.orders.contains_key(&client_order_id));
         assert!(!state.sequences.contains_key(&5));
+    }
+
+    #[test]
+    fn event_page_advances_cursor_monotonically_and_skips_replays() {
+        let state = Arc::new(Mutex::new(ExecutionState::default()));
+        state.lock().unwrap().cursor = SharedEventCursor::new(Some(EventId {
+            log_index: 10,
+            ordinal: 1,
+        }));
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            nautilus_model::identifiers::TraderId::from("TESTER-001"),
+            AccountId::from("MATCHENGINE-001"),
+            AccountType::Cash,
+            None,
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        let page: EventsResponse = serde_json::from_value(serde_json::json!({
+            "events": [
+                {"event_id": {"log_index": 10, "ordinal": 1}, "kind": "rested", "order_sequence": 1},
+                {"event_id": {"log_index": 11, "ordinal": 0}, "kind": "rested", "order_sequence": 2}
+            ],
+            "next_after": {"log_index": 11, "ordinal": 0},
+            "oldest_event_id": {"log_index": 1, "ordinal": 0},
+            "last_event_id": {"log_index": 11, "ordinal": 0},
+            "has_more": false
+        }))
+        .unwrap();
+        assert_eq!(process_event_page(&emitter, &state, &page), 1);
+        assert_eq!(
+            state.lock().unwrap().cursor.get(),
+            Some(EventId {
+                log_index: 11,
+                ordinal: 0
+            })
+        );
+        assert_eq!(process_event_page(&emitter, &state, &page), 0);
+        let older: EventsResponse = serde_json::from_value(serde_json::json!({
+            "events": [],
+            "next_after": {"log_index": 9, "ordinal": 0},
+            "oldest_event_id": {"log_index": 1, "ordinal": 0},
+            "last_event_id": {"log_index": 9, "ordinal": 0},
+            "has_more": false
+        }))
+        .unwrap();
+        process_event_page(&emitter, &state, &older);
+        assert_eq!(
+            state.lock().unwrap().cursor.get(),
+            Some(EventId {
+                log_index: 11,
+                ordinal: 0
+            })
+        );
     }
 }

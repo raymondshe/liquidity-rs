@@ -1,21 +1,37 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rust_decimal::Decimal;
-use tokio::time::MissedTickBehavior;
+use serde_json::Value;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::MissedTickBehavior,
+};
 
 use super::client::{
-    DeliveryClient, OrderStateOutcome, is_rejected, is_terminal, normalized_state,
+    BatchOrder, DeliveryClient, OrderStateOutcome, is_rejected, is_terminal, normalized_state,
 };
-use super::model::{BackendsResponse, DeliverySide};
+use super::model::{
+    BackendsResponse, DeliverySide, DeliveryState, DepthLevel, DeskOrder, EngineOrder,
+    MarkView as DeliveryMarkView, OrdersView, PerpState, PositionEntry, PositionView,
+};
 use crate::quoting::DepthScales;
 use crate::strategy::DepthMotion;
+use crate::venue::book::BookTicker;
+use crate::venue::private_ws::{
+    AccountUpdate, DeskPrivateEvent, SharedEventCursor, StreamHealth, run_desk_private_stream,
+    ws_root_from_url,
+};
+use crate::venue::ws::{MarkPriceEvent, MarketDataEvent, TradeEvent, run_market_data_stream};
 use crate::venue_write_lock::{VenueWriteLock, default_venue_lock_path};
 
 #[derive(Clone, Debug)]
 pub struct DeliveryConfig {
     pub rest_url: String,
+    pub ws_url: String,
     pub user_id: u64,
     pub targets: Vec<String>,
     pub trading_enabled: bool,
@@ -43,6 +59,7 @@ impl DeliveryConfig {
     pub fn from_env() -> Result<Self> {
         let config = Self {
             rest_url: env_or("DELIVERY_REST_URL", "http://127.0.0.1:8080"),
+            ws_url: env_or("DELIVERY_WS_URL", ""),
             user_id: parse_env("DELIVERY_USER_ID", "1")?,
             targets: parse_list_env("DELIVERY_TARGETS"),
             trading_enabled: parse_bool_env("DELIVERY_TRADING_ENABLED", false)?,
@@ -417,6 +434,317 @@ struct StepStats {
     plan: Option<QuotePlan>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct DeliveryTargetLive {
+    state: DeliveryState,
+    initialized: bool,
+    market_connected: bool,
+    private_connected: bool,
+    force_reconcile: bool,
+}
+
+impl DeliveryTargetLive {
+    fn streams_ready(&self) -> bool {
+        self.market_connected && self.private_connected
+    }
+}
+
+type SharedLives = Arc<Mutex<HashMap<String, DeliveryTargetLive>>>;
+
+struct TargetStreams {
+    shutdown: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+fn live_value(lives: &SharedLives, target: &str) -> DeliveryTargetLive {
+    lives
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(target)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn with_live<F>(lives: &SharedLives, target: &str, mutate: F)
+where
+    F: FnOnce(&mut DeliveryTargetLive),
+{
+    let mut guard = lives
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    mutate(guard.entry(target.to_string()).or_default());
+}
+
+fn json_decimal(value: &Value) -> Option<Decimal> {
+    value
+        .as_str()
+        .map(ToOwned::to_owned)
+        .or_else(|| value.as_i64().map(|inner| inner.to_string()))
+        .or_else(|| value.as_u64().map(|inner| inner.to_string()))
+        .and_then(|text| text.trim().parse::<Decimal>().ok())
+}
+
+fn parse_delivery_mark(value: &Value) -> Option<DeliveryMarkView> {
+    let object = value.as_object()?;
+    let mark = object
+        .get("mark")
+        .and_then(json_decimal)
+        .map(|value| value.normalize().to_string())?;
+    let index = object
+        .get("index")
+        .and_then(json_decimal)
+        .map(|value| value.normalize().to_string())
+        .unwrap_or_else(|| mark.clone());
+    let timestamp_ms = object
+        .get("timestampMs")
+        .or_else(|| object.get("timestamp_ms"))
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .unwrap_or(0);
+    Some(DeliveryMarkView {
+        mark,
+        index,
+        timestamp_ms,
+    })
+}
+
+fn apply_delivery_account_update(live: &mut DeliveryTargetLive, update: &AccountUpdate) {
+    let perp = live.state.perp.get_or_insert_with(PerpState::default);
+    let account = perp.account.get_or_insert_with(Default::default);
+    if let Some(available) = update.available() {
+        account.available = available.normalize().to_string();
+    }
+    if let Some(held) = update.held() {
+        account.held = held.normalize().to_string();
+    }
+    if let Some(mark) = update.mark.as_ref().and_then(parse_delivery_mark) {
+        perp.mark = Some(mark);
+    }
+    let fallback_instrument = perp.instrument;
+    let positions: Vec<PositionEntry> = update
+        .positions()
+        .iter()
+        .filter_map(|position| {
+            let size = position.size_decimal()?;
+            Some(PositionEntry {
+                position: PositionView {
+                    instrument: position.instrument.or(fallback_instrument),
+                    size: size.normalize().to_string(),
+                    entry_price: String::new(),
+                    state: if size.is_zero() {
+                        "Closed".to_string()
+                    } else {
+                        "Open".to_string()
+                    },
+                },
+            })
+        })
+        .collect();
+    perp.positions = positions;
+}
+
+fn apply_delivery_market_event(live: &mut DeliveryTargetLive, event: &MarketDataEvent) {
+    match event {
+        MarketDataEvent::Connected => {
+            live.market_connected = true;
+            live.force_reconcile = true;
+        }
+        MarketDataEvent::Disconnected(_) => {
+            live.market_connected = false;
+            live.force_reconcile = true;
+        }
+        MarketDataEvent::Quote(ticker) => apply_book_ticker(live, ticker),
+        MarketDataEvent::Trade(trade) => apply_trade(live, trade),
+        MarketDataEvent::MarkPrice(mark) => apply_mark_price(live, mark),
+        MarketDataEvent::Snapshot(_) | MarketDataEvent::Depth(_) | MarketDataEvent::Resync(_) => {}
+    }
+}
+
+fn apply_book_ticker(live: &mut DeliveryTargetLive, ticker: &BookTicker) {
+    let book = live.state.book.get_or_insert_with(Default::default);
+    let bid_ok = ticker
+        .bid_price
+        .parse::<Decimal>()
+        .is_ok_and(|price| price > Decimal::ZERO);
+    let ask_ok = ticker
+        .ask_price
+        .parse::<Decimal>()
+        .is_ok_and(|price| price > Decimal::ZERO);
+    book.depth.bids = if bid_ok {
+        vec![DepthLevel {
+            price: ticker.bid_price.clone(),
+            volume: ticker.bid_quantity.clone(),
+        }]
+    } else {
+        Vec::new()
+    };
+    book.depth.asks = if ask_ok {
+        vec![DepthLevel {
+            price: ticker.ask_price.clone(),
+            volume: ticker.ask_quantity.clone(),
+        }]
+    } else {
+        Vec::new()
+    };
+}
+
+fn apply_trade(live: &mut DeliveryTargetLive, trade: &TradeEvent) {
+    let book = live.state.book.get_or_insert_with(Default::default);
+    book.last_trade_price = Some(trade.price.clone());
+}
+
+fn apply_mark_price(live: &mut DeliveryTargetLive, mark: &MarkPriceEvent) {
+    let perp = live.state.perp.get_or_insert_with(PerpState::default);
+    perp.mark = Some(DeliveryMarkView {
+        mark: mark.mark_price.clone(),
+        index: mark
+            .index_price
+            .clone()
+            .unwrap_or_else(|| mark.mark_price.clone()),
+        timestamp_ms: mark.event_time_ms.unwrap_or_else(now_ms),
+    });
+}
+
+async fn run_delivery_private_consumer(
+    mut receiver: mpsc::Receiver<DeskPrivateEvent>,
+    target: String,
+    lives: SharedLives,
+    cursor: SharedEventCursor,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_ok() && *shutdown.borrow() {
+                    return;
+                }
+            }
+            event = receiver.recv() => match event {
+                Some(DeskPrivateEvent::Connected) => {
+                    with_live(&lives, &target, |live| {
+                        live.private_connected = true;
+                        live.force_reconcile = true;
+                    });
+                }
+                Some(DeskPrivateEvent::Disconnected(reason)) => {
+                    with_live(&lives, &target, |live| {
+                        live.private_connected = false;
+                        live.force_reconcile = true;
+                    });
+                    log::warn!("delivery {target} private updates degraded; falling back to REST: {reason}");
+                }
+                Some(DeskPrivateEvent::Assets(_)) => {}
+                Some(DeskPrivateEvent::Events(page)) => {
+                    let next = page
+                        .next_after
+                        .or_else(|| page.events.last().and_then(|event| event.event_id))
+                        .or(page.last_event_id);
+                    if let Some(next) = next {
+                        let current = cursor.get();
+                        if current.is_none_or(|current| next > current) {
+                            cursor.set(Some(next));
+                        }
+                    }
+                }
+                Some(DeskPrivateEvent::OrderUpdate(update)) => {
+                    let Some(sequence) = update.sequence else {
+                        continue;
+                    };
+                    let terminal = update.remaining == Some(Decimal::ZERO)
+                        || (matches!(
+                            update.kind.as_deref(),
+                            Some("cancelled" | "expired" | "rejected" | "fill")
+                        ) && update.remaining.is_none_or(|remaining| remaining.is_zero()))
+                        || matches!(
+                            update.status.as_deref(),
+                            Some("CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED" | "FILLED")
+                        );
+                    with_live(&lives, &target, |live| {
+                        let Some(orders) = live.state.orders.as_mut() else {
+                            return;
+                        };
+                        if terminal {
+                            orders.items.retain(|entry| entry.order.sequence != sequence);
+                        } else if let Some(remaining) = update.remaining {
+                            for entry in &mut orders.items {
+                                if entry.order.sequence == sequence {
+                                    entry.order.volume = remaining.normalize().to_string();
+                                }
+                            }
+                        }
+                        orders.total = orders.items.len() as u64;
+                    });
+                }
+                Some(DeskPrivateEvent::AccountUpdate(update)) => {
+                    with_live(&lives, &target, |live| {
+                        apply_delivery_account_update(live, &update);
+                    });
+                }
+                Some(DeskPrivateEvent::Resync { reason }) => {
+                    if reason == "tail" {
+                        log::debug!("delivery {target} private stream started at retained tail");
+                    } else {
+                        with_live(&lives, &target, |live| {
+                            live.force_reconcile = true;
+                        });
+                        cursor.set(None);
+                        log::warn!("delivery {target} private resync requested ({reason}); reconciling over REST");
+                    }
+                }
+                None => {
+                    with_live(&lives, &target, |live| {
+                        live.private_connected = false;
+                        live.force_reconcile = true;
+                    });
+                    log::warn!("delivery {target} private stream ended; falling back to REST");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn run_delivery_market_consumer(
+    mut receiver: mpsc::Receiver<MarketDataEvent>,
+    target: String,
+    lives: SharedLives,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_ok() && *shutdown.borrow() {
+                    return;
+                }
+            }
+            event = receiver.recv() => match event {
+                Some(event) => {
+                    if matches!(event, MarketDataEvent::Connected) {
+                        log::info!("delivery {target} market data WebSocket connected");
+                    }
+                    if matches!(event, MarketDataEvent::Disconnected(_)) {
+                        log::warn!("delivery {target} market data degraded; falling back to REST state");
+                    }
+                    with_live(&lives, &target, |live| {
+                        apply_delivery_market_event(live, &event);
+                    });
+                }
+                None => {
+                    with_live(&lives, &target, |live| {
+                        live.market_connected = false;
+                        live.force_reconcile = true;
+                    });
+                    log::warn!("delivery {target} market data stream ended; falling back to REST");
+                    return;
+                }
+            }
+        }
+    }
+}
+
 pub struct DeliveryMarketMaker {
     config: DeliveryConfig,
     client: DeliveryClient,
@@ -425,11 +753,21 @@ pub struct DeliveryMarketMaker {
     depth: DepthMotion,
     cycles: u64,
     sequence: u64,
+    lives: SharedLives,
+    streams: HashMap<String, TargetStreams>,
+    ws_root: Option<String>,
+    market_ws_url: Option<String>,
 }
 
 impl DeliveryMarketMaker {
     pub fn new(config: DeliveryConfig, client: DeliveryClient) -> Self {
         let depth = DepthMotion::new(config.depth_levels.max(1), config.depth_size_jitter);
+        let ws_root = ws_root_from_url(&config.rest_url).ok();
+        let market_ws_url = if !config.ws_url.trim().is_empty() {
+            Some(config.ws_url.trim().to_string())
+        } else {
+            ws_root.as_ref().map(|root| format!("{root}/md/ws"))
+        };
         Self {
             config,
             client,
@@ -438,7 +776,188 @@ impl DeliveryMarketMaker {
             depth,
             cycles: 0,
             sequence: 0,
+            lives: Arc::new(Mutex::new(HashMap::new())),
+            streams: HashMap::new(),
+            ws_root,
+            market_ws_url,
         }
+    }
+
+    async fn sync_target_streams(&mut self) {
+        let active: HashSet<String> = self.targets.iter().cloned().collect();
+        let dead: Vec<String> = self
+            .streams
+            .iter()
+            .filter(|(_, handle)| handle.tasks.iter().any(|task| task.is_finished()))
+            .map(|(target, _)| target.clone())
+            .collect();
+        for target in dead {
+            if let Some(handle) = self.streams.remove(&target) {
+                let _ = handle.shutdown.send(true);
+                for task in handle.tasks {
+                    task.abort();
+                }
+            }
+            log::warn!("delivery {target} stream task ended unexpectedly; restarting");
+            with_live(&self.lives, &target, |live| {
+                live.market_connected = false;
+                live.private_connected = false;
+                live.force_reconcile = true;
+            });
+        }
+        let removed: Vec<String> = self
+            .streams
+            .keys()
+            .filter(|target| !active.contains(*target))
+            .cloned()
+            .collect();
+        for target in removed {
+            if let Some(handle) = self.streams.remove(&target) {
+                let _ = handle.shutdown.send(true);
+                for task in handle.tasks {
+                    task.abort();
+                }
+            }
+            self.lives
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&target);
+        }
+        let missing: Vec<String> = self
+            .targets
+            .iter()
+            .filter(|target| !self.streams.contains_key(*target))
+            .cloned()
+            .collect();
+        for target in missing {
+            let state = match self.client.state(&target, 5).await {
+                Ok(state) => Some(state),
+                Err(error) => {
+                    log::warn!("delivery {target} initial REST state failed: {error:#}");
+                    None
+                }
+            };
+            with_live(&self.lives, &target, |live| {
+                if let Some(state) = state {
+                    live.state = state;
+                    live.initialized = true;
+                }
+                live.force_reconcile = true;
+            });
+            let (Some(ws_root), Some(market_ws)) =
+                (self.ws_root.clone(), self.market_ws_url.clone())
+            else {
+                continue;
+            };
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let mut tasks = Vec::new();
+            let (event_tx, event_rx) = mpsc::channel(512);
+            let cursor = SharedEventCursor::default();
+            let health = StreamHealth::default();
+            tasks.push(tokio::spawn(run_desk_private_stream(
+                ws_root,
+                target.clone(),
+                self.config.user_id,
+                cursor.clone(),
+                health,
+                event_tx,
+                shutdown_rx.clone(),
+            )));
+            tasks.push(tokio::spawn(run_delivery_private_consumer(
+                event_rx,
+                target.clone(),
+                Arc::clone(&self.lives),
+                cursor,
+                shutdown_rx.clone(),
+            )));
+            let (market_tx, market_rx) = mpsc::channel(512);
+            tasks.push(tokio::spawn(run_market_data_stream(
+                market_ws,
+                target.clone(),
+                true,
+                market_tx,
+                shutdown_rx.clone(),
+            )));
+            tasks.push(tokio::spawn(run_delivery_market_consumer(
+                market_rx,
+                target.clone(),
+                Arc::clone(&self.lives),
+                shutdown_rx,
+            )));
+            self.streams.insert(
+                target,
+                TargetStreams {
+                    shutdown: shutdown_tx,
+                    tasks,
+                },
+            );
+        }
+    }
+
+    fn stop_streams(&mut self) {
+        for (_, handle) in self.streams.drain() {
+            let _ = handle.shutdown.send(true);
+            for task in handle.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    fn cache_put_order(
+        &self,
+        target: &str,
+        side: DeliverySide,
+        price: Decimal,
+        quantity: Decimal,
+        sequence: u64,
+    ) {
+        let user_id = self.config.user_id;
+        with_live(&self.lives, target, |live| {
+            let mut items = live
+                .state
+                .orders
+                .take()
+                .map(|orders| orders.items)
+                .unwrap_or_default();
+            items.retain(|entry| entry.order.sequence != sequence);
+            items.push(DeskOrder {
+                order: EngineOrder {
+                    side: side.as_str().to_string(),
+                    price: price.normalize().to_string(),
+                    volume: quantity.normalize().to_string(),
+                    sequence,
+                    owner_id: Some(user_id),
+                    timestamp: Some(now_ms()),
+                },
+            });
+            let total = items.len() as u64;
+            live.state.orders = Some(OrdersView { total, items });
+        });
+    }
+
+    fn cache_remove_order(&self, target: &str, sequence: u64) {
+        with_live(&self.lives, target, |live| {
+            let Some(orders) = live.state.orders.as_mut() else {
+                return;
+            };
+            orders
+                .items
+                .retain(|entry| entry.order.sequence != sequence);
+            orders.total = orders.items.len() as u64;
+        });
+    }
+
+    fn cache_replace_order(
+        &self,
+        target: &str,
+        old_sequence: u64,
+        side: DeliverySide,
+        price: Decimal,
+        quantity: Decimal,
+        new_sequence: u64,
+    ) {
+        self.cache_remove_order(target, old_sequence);
+        self.cache_put_order(target, side, price, quantity, new_sequence);
     }
 
     async fn refresh_targets(&mut self) -> Result<()> {
@@ -503,6 +1022,7 @@ impl DeliveryMarketMaker {
             self.sweep_all_orders("startup").await;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        self.sync_target_streams().await;
         Ok(())
     }
 
@@ -558,9 +1078,13 @@ impl DeliveryMarketMaker {
                                 "delivery {reason} cancel {target} seq={} failed: {error}",
                                 order.sequence
                             );
+                        } else {
+                            self.cache_remove_order(&target, order.sequence);
                         }
                     }
-                    Err(error) if error.is_not_found() => {}
+                    Err(error) if error.is_not_found() => {
+                        self.cache_remove_order(&target, order.sequence);
+                    }
                     Err(error) => log::warn!(
                         "delivery {reason} cancel {target} seq={} failed: {error}",
                         order.sequence
@@ -584,6 +1108,7 @@ impl DeliveryMarketMaker {
             tokio::select! {
                 _ = &mut shutdown => {
                     log::info!("delivery market maker stopping");
+                    self.stop_streams();
                     if self.config.trading_enabled {
                         self.sweep_all_orders("shutdown").await;
                     }
@@ -591,10 +1116,11 @@ impl DeliveryMarketMaker {
                 }
                 _ = tick.tick() => {
                     self.cycles = self.cycles.saturating_add(1);
-                    if self.cycles.is_multiple_of(self.config.reconcile_every)
-                        && let Err(error) = self.refresh_targets().await
-                    {
-                        log::warn!("delivery target refresh failed: {error:#}");
+                    if self.cycles.is_multiple_of(self.config.reconcile_every) {
+                        if let Err(error) = self.refresh_targets().await {
+                            log::warn!("delivery target refresh failed: {error:#}");
+                        }
+                        self.sync_target_streams().await;
                     }
                     for target in self.targets.clone() {
                         self.step_with_recovery(&target).await;
@@ -698,11 +1224,37 @@ impl DeliveryMarketMaker {
     }
 
     async fn step_target(&mut self, target: &str) -> Result<StepStats> {
-        let state = self
-            .client
-            .state(target, 5)
-            .await
-            .with_context(|| format!("read delivery state for {target}"))?;
+        let cached = live_value(&self.lives, target);
+        let reconcile_cycle = self.cycles.is_multiple_of(self.config.reconcile_every);
+        let need_rest = !cached.initialized
+            || !cached.streams_ready()
+            || cached.force_reconcile
+            || reconcile_cycle;
+        let state = if need_rest {
+            match self.client.state(target, 5).await {
+                Ok(state) => {
+                    with_live(&self.lives, target, |live| {
+                        live.state = state.clone();
+                        live.initialized = true;
+                        live.force_reconcile = false;
+                    });
+                    state
+                }
+                Err(error) => {
+                    if cached.initialized && cached.streams_ready() {
+                        log::warn!(
+                            "delivery {target} REST state unavailable ({error:#}); using live WS state"
+                        );
+                        cached.state
+                    } else {
+                        return Err(error)
+                            .with_context(|| format!("read delivery state for {target}"));
+                    }
+                }
+            }
+        } else {
+            cached.state
+        };
         let levels = self.config.depth_levels;
         self.runtimes
             .entry(target.to_string())
@@ -851,6 +1403,7 @@ impl DeliveryMarketMaker {
         }
 
         if trading_enabled {
+            let mut placements = Vec::new();
             for level in 0..levels {
                 stats.actions += self
                     .sync_side(
@@ -858,6 +1411,7 @@ impl DeliveryMarketMaker {
                         DeliverySide::Buy,
                         level,
                         desired_bids.get(level).cloned(),
+                        &mut placements,
                     )
                     .await?;
             }
@@ -868,9 +1422,11 @@ impl DeliveryMarketMaker {
                         DeliverySide::Sell,
                         level,
                         desired_asks.get(level).cloned(),
+                        &mut placements,
                     )
                     .await?;
             }
+            stats.actions += self.submit_placements(target, placements).await?;
         }
         Ok(stats)
     }
@@ -913,6 +1469,7 @@ impl DeliveryMarketMaker {
                             sequence,
                         });
                     }
+                    self.cache_put_order(target, side, pending.price, pending.quantity, sequence);
                 } else if pending.created.elapsed() >= Duration::from_secs(10) {
                     log::warn!(
                         "delivery {target} {} level={} pending intent {} timed out; resyncing",
@@ -1061,6 +1618,7 @@ impl DeliveryMarketMaker {
                                         "delivery cancel {target} extra order failed: {error}"
                                     ));
                                 }
+                                self.cache_remove_order(target, order.sequence);
                                 log::info!(
                                     "delivery {target} cancelled extra {} order seq={} @ {}",
                                     side.as_str(),
@@ -1070,10 +1628,104 @@ impl DeliveryMarketMaker {
                             }
                         }
                     }
-                    Err(error) if error.is_not_found() => {}
+                    Err(error) if error.is_not_found() => {
+                        self.cache_remove_order(target, order.sequence);
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
+        }
+        Ok(actions)
+    }
+
+    async fn submit_placements(
+        &mut self,
+        target: &str,
+        placements: Vec<(DeliverySide, usize, QuoteLevel)>,
+    ) -> Result<usize> {
+        if placements.is_empty() {
+            return Ok(0);
+        }
+        let orders: Vec<BatchOrder> = placements
+            .iter()
+            .map(|(side, _, desired)| BatchOrder {
+                side: *side,
+                price: desired.price,
+                volume: desired.quantity,
+                leverage: self.config.leverage,
+                reduce_only: false,
+                post_only: true,
+                client_order_id: self.next_request_id("order", target, *side),
+            })
+            .collect();
+        let outcomes = match self.client.place_batch(target, &orders).await {
+            Ok(outcomes) => outcomes,
+            Err(error) if error.is_retryable_halt() => return Err(error.into()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut actions = 0;
+        let mut first_error = None;
+        for ((side, level, desired), outcome) in placements.into_iter().zip(outcomes) {
+            if let Some(error) = outcome.error {
+                if first_error.is_none() {
+                    first_error = Some(format!("delivery place {target} failed: {error}"));
+                }
+                continue;
+            }
+            match outcome.outcome {
+                OrderStateOutcome::Active { sequence, .. } => {
+                    if let Some(runtime) = self.runtimes.get_mut(target)
+                        && let Some(state) = runtime.slot_mut(side, level)
+                    {
+                        state.live = Some(LiveQuote {
+                            price: desired.price,
+                            quantity: desired.quantity,
+                            sequence,
+                        });
+                    }
+                    log::info!(
+                        "delivery {target} placed {} level={} {} @ {} seq={}",
+                        side.as_str(),
+                        level + 1,
+                        desired.quantity.normalize(),
+                        desired.price.normalize(),
+                        sequence
+                    );
+                    self.cache_put_order(target, side, desired.price, desired.quantity, sequence);
+                    actions += 1;
+                }
+                OrderStateOutcome::Terminal { state } => {
+                    if normalized_state(&state) == "filled" {
+                        actions += 1;
+                        continue;
+                    }
+                    if first_error.is_none() {
+                        first_error =
+                            Some(format!("delivery place {target} rejected state={state}"));
+                    }
+                }
+                OrderStateOutcome::Pending { intent_id, state } => {
+                    if let Some(runtime) = self.runtimes.get_mut(target)
+                        && let Some(slot) = runtime.slot_mut(side, level)
+                    {
+                        slot.pending = Some(PendingQuote {
+                            intent_id,
+                            price: desired.price,
+                            quantity: desired.quantity,
+                            created: Instant::now(),
+                        });
+                    }
+                    log::debug!(
+                        "delivery {target} {} level={} place pending state={state}",
+                        side.as_str(),
+                        level + 1
+                    );
+                    actions += 1;
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(anyhow::anyhow!(error));
         }
         Ok(actions)
     }
@@ -1084,6 +1736,7 @@ impl DeliveryMarketMaker {
         side: DeliverySide,
         level: usize,
         desired: Option<QuoteLevel>,
+        placements: &mut Vec<(DeliverySide, usize, QuoteLevel)>,
     ) -> Result<usize> {
         let slot_state = self
             .runtimes
@@ -1132,6 +1785,7 @@ impl DeliveryMarketMaker {
                         {
                             state.live = None;
                         }
+                        self.cache_remove_order(target, live.sequence);
                         return Ok(1);
                     }
                     Err(error) => return Err(error.into()),
@@ -1152,6 +1806,7 @@ impl DeliveryMarketMaker {
                         {
                             state.live = None;
                         }
+                        self.cache_remove_order(target, live.sequence);
                         return Ok(1);
                     }
                     if is_rejected(&error) || error.contains("amend_rejected") {
@@ -1160,6 +1815,7 @@ impl DeliveryMarketMaker {
                         {
                             state.live = None;
                         }
+                        self.cache_remove_order(target, live.sequence);
                         log::warn!(
                             "delivery amend {target} {} level={} seq={} rejected: {error}; resyncing",
                             side.as_str(),
@@ -1181,6 +1837,14 @@ impl DeliveryMarketMaker {
                                 sequence,
                             });
                         }
+                        self.cache_replace_order(
+                            target,
+                            live.sequence,
+                            side,
+                            desired.price,
+                            desired.quantity,
+                            sequence,
+                        );
                         log::debug!(
                             "delivery {target} amended {} level={} {} @ {} seq={}",
                             side.as_str(),
@@ -1197,6 +1861,7 @@ impl DeliveryMarketMaker {
                         {
                             slot.live = None;
                         }
+                        self.cache_remove_order(target, live.sequence);
                         if normalized_state(&state) == "filled" {
                             return Ok(1);
                         }
@@ -1220,6 +1885,7 @@ impl DeliveryMarketMaker {
                                 created: Instant::now(),
                             });
                         }
+                        self.cache_remove_order(target, live.sequence);
                         log::debug!(
                             "delivery {target} {} level={} amend pending state={state}",
                             side.as_str(),
@@ -1230,76 +1896,8 @@ impl DeliveryMarketMaker {
                 }
             }
             (None, Some(desired)) => {
-                let client_order_id = self.next_request_id("order", target, side);
-                let outcome = match self
-                    .client
-                    .place(
-                        target,
-                        side,
-                        desired.price,
-                        desired.quantity,
-                        self.config.leverage,
-                        false,
-                        true,
-                        &client_order_id,
-                    )
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(error) if error.is_retryable_halt() => return Err(error.into()),
-                    Err(error) => return Err(error.into()),
-                };
-                if let Some(error) = outcome.error {
-                    return Err(anyhow::anyhow!("delivery place {target} failed: {error}"));
-                }
-                match outcome.outcome {
-                    OrderStateOutcome::Active { sequence, .. } => {
-                        if let Some(runtime) = self.runtimes.get_mut(target)
-                            && let Some(state) = runtime.slot_mut(side, level)
-                        {
-                            state.live = Some(LiveQuote {
-                                price: desired.price,
-                                quantity: desired.quantity,
-                                sequence,
-                            });
-                        }
-                        log::info!(
-                            "delivery {target} placed {} level={} {} @ {} seq={}",
-                            side.as_str(),
-                            level + 1,
-                            desired.quantity.normalize(),
-                            desired.price.normalize(),
-                            sequence
-                        );
-                        Ok(1)
-                    }
-                    OrderStateOutcome::Terminal { state } => {
-                        if normalized_state(&state) == "filled" {
-                            return Ok(1);
-                        }
-                        Err(anyhow::anyhow!(
-                            "delivery place {target} rejected state={state}"
-                        ))
-                    }
-                    OrderStateOutcome::Pending { intent_id, state } => {
-                        if let Some(runtime) = self.runtimes.get_mut(target)
-                            && let Some(slot) = runtime.slot_mut(side, level)
-                        {
-                            slot.pending = Some(PendingQuote {
-                                intent_id,
-                                price: desired.price,
-                                quantity: desired.quantity,
-                                created: Instant::now(),
-                            });
-                        }
-                        log::debug!(
-                            "delivery {target} {} level={} place pending state={state}",
-                            side.as_str(),
-                            level + 1
-                        );
-                        Ok(1)
-                    }
-                }
+                placements.push((side, level, desired));
+                Ok(0)
             }
             (Some(live), None) => {
                 let request_id = self.next_request_id("cancel", target, side);
@@ -1335,6 +1933,7 @@ impl DeliveryMarketMaker {
                 {
                     state.live = None;
                 }
+                self.cache_remove_order(target, live.sequence);
                 log::info!(
                     "delivery {target} cancelled {} order level={} seq={} @ {}",
                     side.as_str(),
@@ -1611,5 +2210,76 @@ mod tests {
         assert_eq!(state.account_available(), dec!(0.999));
         assert_eq!(state.best_bid(), dec!(44985.9));
         assert_eq!(state.best_ask(), dec!(45004));
+    }
+
+    #[test]
+    fn delivery_private_and_market_updates_refresh_live_state() {
+        let mut live = DeliveryTargetLive {
+            initialized: true,
+            ..Default::default()
+        };
+        live.state.perp = Some(PerpState {
+            instrument: Some(7),
+            ..Default::default()
+        });
+        let account: AccountUpdate = serde_json::from_value(serde_json::json!({
+            "e": "ACCOUNT_UPDATE",
+            "acct": {"available": "9.5", "held": "0.5"},
+            "mark": {"mark": "45000.5", "index": "44999.5", "timestampMs": 1234},
+            "a": {
+                "P": [
+                    {"s": "btcusd-270326", "pa": "-2", "i": 7},
+                    {"s": "btcusd-270326", "pa": "0", "i": 8}
+                ]
+            }
+        }))
+        .unwrap();
+        apply_delivery_account_update(&mut live, &account);
+        assert_eq!(live.state.account_available(), dec!(9.5));
+        assert_eq!(live.state.position(), dec!(-2));
+        assert_eq!(live.state.mark(), Some(dec!(45000.5)));
+        assert_eq!(live.state.mark_timestamp_ms(), Some(1234));
+
+        apply_delivery_market_event(
+            &mut live,
+            &MarketDataEvent::Quote(BookTicker {
+                event_time_ms: Some(1),
+                update_id: 1,
+                bid_price: "44990.0".into(),
+                bid_quantity: "2".into(),
+                ask_price: "45010.0".into(),
+                ask_quantity: "3".into(),
+            }),
+        );
+        apply_delivery_market_event(
+            &mut live,
+            &MarketDataEvent::Trade(TradeEvent {
+                event_time_ms: Some(2),
+                symbol: "btcusd-270326".into(),
+                ordinal: None,
+                log_index: None,
+                price: "45001.0".into(),
+                quantity: "1".into(),
+                trade_time_ms: None,
+                buyer_is_maker: false,
+            }),
+        );
+        apply_delivery_market_event(
+            &mut live,
+            &MarketDataEvent::MarkPrice(MarkPriceEvent {
+                event_time_ms: Some(5678),
+                symbol: "btcusd-270326".into(),
+                mark_price: "45020.0".into(),
+                index_price: Some("45019.0".into()),
+                funding_rate: None,
+                next_funding_ms: None,
+                healthy: Some(true),
+            }),
+        );
+        assert_eq!(live.state.best_bid(), dec!(44990));
+        assert_eq!(live.state.best_ask(), dec!(45010));
+        assert_eq!(live.state.last_trade(), Some(dec!(45001)));
+        assert_eq!(live.state.mark(), Some(dec!(45020)));
+        assert_eq!(live.state.mark_timestamp_ms(), Some(5678));
     }
 }
