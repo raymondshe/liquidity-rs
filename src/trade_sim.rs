@@ -80,6 +80,7 @@ struct SimConfig {
     options_leverage: u32,
     options_fund_usd: Decimal,
     options_min_collateral: Decimal,
+    options_spot_reserve: Decimal,
     options_expiry_cutoff_ms: u64,
     delivery_targets: Vec<String>,
     delivery_size: Decimal,
@@ -118,6 +119,7 @@ impl SimConfig {
             options_leverage: parse_env("SIM_OPTIONS_LEVERAGE", "5")?,
             options_fund_usd: parse_env("SIM_OPTIONS_FUND_USD", "100000")?,
             options_min_collateral: parse_env("SIM_OPTIONS_MIN_COLLATERAL", "10000")?,
+            options_spot_reserve: parse_env("SIM_OPTIONS_SPOT_RESERVE", "1000")?,
             options_expiry_cutoff_ms: parse_env::<u64>("SIM_OPTIONS_EXPIRY_CUTOFF_SECS", "300")?
                 .checked_mul(1000)
                 .context("SIM_OPTIONS_EXPIRY_CUTOFF_SECS is too large")?,
@@ -150,6 +152,7 @@ impl SimConfig {
             || config.options_leverage == 0
             || config.options_fund_usd < Decimal::ZERO
             || config.options_min_collateral < Decimal::ZERO
+            || config.options_spot_reserve < Decimal::ZERO
             || config.delivery_size <= Decimal::ZERO
             || config.delivery_leverage == 0
             || config.delivery_fund_amount < Decimal::ZERO
@@ -613,6 +616,10 @@ fn cap_quantity(
 /// the live spread, on the side the taker is about to hit. Keeping both legs
 /// inside the simulator avoids filling a fast-amending maker order while an
 /// amend is in flight.
+fn transferable_spot_funds(spot_free: Decimal, reserve: Decimal, desired: Decimal) -> Decimal {
+    desired.min((spot_free - reserve).max(Decimal::ZERO))
+}
+
 fn plan_spot_maker(taker_side: Side, quote: &BookQuote, size: Decimal) -> Option<TradePlan> {
     if quote.best_bid <= Decimal::ZERO
         || quote.best_ask <= quote.best_bid
@@ -1819,10 +1826,11 @@ impl Simulator {
             .bff
             .asset_free(&config.spot_target, config.user_id, &quote_asset)
             .await?;
-        let reserve = Decimal::from(1);
-        let amount = config
-            .options_fund_usd
-            .min((spot_free - reserve).max(Decimal::ZERO));
+        let amount = transferable_spot_funds(
+            spot_free,
+            config.options_spot_reserve,
+            config.options_fund_usd,
+        );
         if amount <= Decimal::ZERO {
             warn!(
                 "options collateral {available} below {} but spot {} free {quote_asset} is {spot_free}",
@@ -2677,6 +2685,26 @@ mod tests {
         assert_eq!(sell.side, Side::Buy);
         assert_eq!(sell.price, dec!(100.01));
         assert_eq!(sell.quantity, dec!(2));
+    }
+
+    #[test]
+    fn options_funding_preserves_the_spot_quote_reserve() {
+        assert_eq!(
+            transferable_spot_funds(dec!(10000.5), dec!(1000), dec!(100000)),
+            dec!(9000.5)
+        );
+        assert_eq!(
+            transferable_spot_funds(dec!(10000.5), dec!(1000), dec!(2500)),
+            dec!(2500)
+        );
+        assert_eq!(
+            transferable_spot_funds(dec!(1000), dec!(1000), dec!(100000)),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            transferable_spot_funds(dec!(1), dec!(1000), dec!(100000)),
+            Decimal::ZERO
+        );
     }
 
     #[test]
