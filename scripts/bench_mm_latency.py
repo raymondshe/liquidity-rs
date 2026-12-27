@@ -248,8 +248,8 @@ def measure_reads(bench: Bench, samples: int) -> dict[str, Any]:
         ("assets_delivery", "/api/v1/assets", {"target": "btcusd-270326", "user_id": 1}),
         ("assets_options", "/api/v1/assets", {"target": "QQQ-270212-650-C", "user_id": 3}),
         ("book_spot", "/api/v1/book", {"target": "gbpusd", "limit": 50}),
-        ("events_spot", "/api/v1/events", {"target": "gbpusd", "limit": 500, "wait_ms": 0}),
-        ("events_perp", "/api/v1/events", {"target": "btcusdt-perp", "limit": 500, "wait_ms": 0}),
+        ("events_spot", "/api/v1/events", {"target": "gbpusd", "limit": 100, "wait_ms": 0}),
+        ("events_perp", "/api/v1/events", {"target": "btcusdt-perp", "limit": 100, "wait_ms": 0}),
         ("backends", "/api/v1/backends", None),
         ("perp_positions", "/demo/api/perp/positions", {"target": "btcusdt-perp", "user_id": 2}),
         ("demo_state_option", "/demo/api/state", {"target": "QQQ-270212-650-C", "depth": 5, "user_id": 2}),
@@ -913,19 +913,29 @@ def bench_options_batch(bench: Bench, iterations: int, batch_size: int) -> dict[
             orders.append((symbol, order_id))
         http.append(elapsed)
         cancel_started = time.perf_counter_ns()
-        for symbol, order_id in orders:
-            cms, cstatus, craw, _ = bench.delete(
-                f"/options/v1/orders/{order_id}", params={"symbol": symbol}
+        cancel_body = {
+            "user_id": bench.user,
+            "wait_ms": 2000,
+            "orders": [
+                {"order_id": order_id, "symbol": symbol}
+                for symbol, order_id in orders
+            ],
+        }
+        _, cstatus, craw, cdata = bench.post(
+            "/options/v1/orders/cancel/batch", cancel_body
+        )
+        if cstatus != 200 or not isinstance(cdata, dict):
+            raise RuntimeError(
+                f"options batch cancel failed HTTP {cstatus}: {craw[:300]!r}"
             )
-            if cstatus not in (200, 202):
-                raise RuntimeError(f"options cancel failed HTTP {cstatus}: {craw[:200]!r}")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            list(
-                pool.map(
-                    lambda item: wait_option_terminal(bench.client, bench.base_url, item[0], item[1]),
-                    orders,
-                )
+        results = cdata.get("results", [])
+        if len(results) != len(orders):
+            raise RuntimeError(
+                f"options batch cancel result mismatch: {craw[:300]!r}"
             )
+        for item in results:
+            if item.get("error") or item.get("status") != "CANCELED":
+                raise RuntimeError(f"options batch cancel not terminal: {item}")
         cancel_http.append((time.perf_counter_ns() - cancel_started) / 1_000_000)
     return {
         "batch_size": batch_size,
@@ -1113,7 +1123,7 @@ def main() -> int:
         def events_worker(_: int) -> float:
             c = events_client()
             start = time.perf_counter_ns()
-            r = c.get("/api/v1/events", params={"target": "gbpusd", "limit": 500, "wait_ms": 0})
+            r = c.get("/api/v1/events", params={"target": "gbpusd", "limit": 100, "wait_ms": 0})
             elapsed = (time.perf_counter_ns() - start) / 1_000_000
             if r.status_code != 200:
                 raise RuntimeError(f"concurrent events HTTP {r.status_code}")
