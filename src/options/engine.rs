@@ -302,14 +302,6 @@ impl OptionsLiveCache {
         self.needs_resync = false;
         self.updated_at = Some(Instant::now());
     }
-
-    fn open_orders(&self) -> Vec<OrderView> {
-        self.orders
-            .values()
-            .filter(|order| order.is_open())
-            .cloned()
-            .collect()
-    }
 }
 
 struct Engine {
@@ -439,17 +431,6 @@ impl Engine {
                 .unwrap_or(Decimal::ZERO);
         }
         true
-    }
-
-    fn private_open_orders(&self) -> Option<Vec<OrderView>> {
-        if !self.private_ready() {
-            return None;
-        }
-        let cache = self
-            .live
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Some(cache.open_orders())
     }
 }
 
@@ -902,15 +883,11 @@ impl Engine {
         if self.closing_contracts.is_empty() && !periodic_scan {
             return;
         }
-        let open = if self.private_ready() {
-            self.private_open_orders().unwrap_or_default()
-        } else {
-            match self.client.all_open_orders(&self.config.underlying).await {
-                Ok(rows) => rows,
-                Err(error) => {
-                    log::warn!("unable to verify expiring options orders: {error}");
-                    return;
-                }
+        let open = match self.client.all_open_orders(&self.config.underlying).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("unable to verify expiring options orders: {error}");
+                return;
             }
         };
         let active_ids: HashSet<u64> = self
@@ -1244,21 +1221,26 @@ impl Engine {
         if self.contracts.is_empty() {
             return;
         }
-        let orders = if let Some(orders) = self.private_open_orders() {
-            orders
-        } else {
-            match self.client.all_open_orders(&self.config.underlying).await {
-                Ok(orders) => orders,
-                Err(error) => {
-                    log::debug!("unable to reconcile options orders: {error}");
-                    return;
-                }
+        // Authoritative open-order reconciliation stays on REST: the private
+        // options SNAPSHOT/OVERVIEW_PATCH window carries only the most recent
+        // 50 orders, so an older still-open order can appear in removedOrders
+        // without being terminal. Run every reconcile cycle (or immediately
+        // when the private stream is unhealthy) and cancel any untracked
+        // orders so replaced/failed-amend quotes cannot accumulate on the book.
+        if self.private_ready() && !self.cycles.is_multiple_of(self.config.reconcile_every) {
+            return;
+        }
+        let orders = match self.client.all_open_orders(&self.config.underlying).await {
+            Ok(orders) => orders,
+            Err(error) => {
+                log::debug!("unable to reconcile options orders: {error}");
+                return;
             }
         };
         let open: HashMap<String, OrderView> = orders
-            .into_iter()
+            .iter()
             .filter(|order| order.is_open())
-            .map(|order| (order.id.clone(), order))
+            .map(|order| (order.id.clone(), order.clone()))
             .collect();
         for state in self.contracts.values_mut() {
             for side in [Side::Buy, Side::Sell] {
@@ -1291,6 +1273,65 @@ impl Engine {
                     }
                 }
             }
+        }
+        if !self.config.trading_enabled || !self.startup_sweep_done || open.is_empty() {
+            return;
+        }
+        let tracked: HashSet<String> = self
+            .contracts
+            .values()
+            .flat_map(|state| {
+                [state.bid.as_ref(), state.ask.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|quote| quote.order_id.clone())
+            })
+            .collect();
+        let untracked: Vec<&OrderView> = open
+            .values()
+            .filter(|order| !tracked.contains(&order.id))
+            .filter(|order| !order.cancel_pending)
+            .filter(|order| !order.state.eq_ignore_ascii_case("pendingcancel"))
+            .collect();
+        if untracked.is_empty() {
+            return;
+        }
+        let contract_ids: HashSet<u64> = untracked.iter().map(|order| order.contract).collect();
+        self.resolve_known_contracts(&contract_ids).await;
+        let targets: Vec<(String, String)> = untracked
+            .iter()
+            .filter_map(|order| {
+                let symbol = self
+                    .known_contracts
+                    .get(&order.contract)
+                    .map(|contract| contract.symbol.clone())
+                    .or_else(|| {
+                        self.contracts
+                            .values()
+                            .find(|state| state.contract.contract_id == order.contract)
+                            .map(|state| state.contract.symbol.clone())
+                    })
+                    .filter(|symbol| !symbol.is_empty())?;
+                Some((order.id.clone(), symbol))
+            })
+            .collect();
+        let mut requested = 0usize;
+        for (order_id, symbol) in targets {
+            match self.client.cancel(&order_id, &symbol).await {
+                Ok(_) => requested += 1,
+                Err(error) => {
+                    if !is_unknown_order_message(&error.to_string()) {
+                        log::warn!(
+                            "reconcile cancel untracked options order {order_id} failed: {error}"
+                        );
+                    }
+                }
+            }
+        }
+        if requested > 0 {
+            log::info!(
+                "options reconcile requested {requested} cancel(s) for untracked open orders"
+            );
         }
     }
 
@@ -2975,7 +3016,14 @@ mod tests {
         assert_eq!(cache.available, dec!(1000));
         assert_eq!(cache.held, dec!(50));
         assert_eq!(cache.positions.get(&5), Some(&dec!(2)));
-        assert_eq!(cache.open_orders().len(), 1);
+        assert_eq!(
+            cache
+                .orders
+                .values()
+                .filter(|order| order.is_open())
+                .count(),
+            1
+        );
 
         let patch: crate::venue::private_ws::OptionsPatchFrame =
             serde_json::from_value(serde_json::json!({
@@ -2996,13 +3044,22 @@ mod tests {
         assert_eq!(cache.held, dec!(150));
         assert_eq!(cache.positions.get(&5), None);
         assert_eq!(cache.positions.get(&6), Some(&dec!(-1)));
-        let open = cache.open_orders();
+        let open: Vec<&OrderView> = cache
+            .orders
+            .values()
+            .filter(|order| order.is_open())
+            .collect();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, "102");
 
         // Duplicate/stale replay does not overwrite newer state.
         cache.apply_patch(&patch);
         assert_eq!(cache.available, dec!(900));
-        assert_eq!(cache.open_orders()[0].id, "102");
+        let open: Vec<&OrderView> = cache
+            .orders
+            .values()
+            .filter(|order| order.is_open())
+            .collect();
+        assert_eq!(open[0].id, "102");
     }
 }

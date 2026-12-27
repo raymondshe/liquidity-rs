@@ -68,7 +68,28 @@ supervise() {
   while true; do
     rotate_if_large "$log"
     printf '[%s] supervisor starting %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" >> "$log"
-    "$@" >> "$log" 2>&1
+    "$@" >> "$log" 2>&1 &
+    local child=$!
+    local last_stop_notice=0
+    while true; do
+      local state
+      state="$(ps -o stat= -p "$child" 2>/dev/null | tr -d '[:space:]')"
+      if [ -z "$state" ] || [[ "$state" == Z* ]]; then
+        break
+      fi
+      if [[ "$state" == *T* ]]; then
+        local now
+        now="$(date +%s)"
+        if [ $((now - last_stop_notice)) -ge 10 ]; then
+          printf '[%s] supervisor: %s pid=%s is stopped (state=%s); sending SIGCONT\n' \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$child" "$state" >> "$log"
+          last_stop_notice=$now
+        fi
+        kill -CONT "$child" 2>/dev/null || true
+      fi
+      sleep 1
+    done
+    wait "$child"
     code=$?
     printf '[%s] supervisor: %s exited code=%s; restarting in 2s\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$code" >> "$log"
