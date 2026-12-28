@@ -44,7 +44,7 @@ impl Config {
         let rest_url = env_or("DEMO_REST_URL", "http://127.0.0.1:8080");
         let ws_url = env_or("DEMO_WS_URL", "ws://127.0.0.1:8080/md/ws");
         let target = env_or("DEMO_TARGET", "gbpusd");
-        let user_id = parse_env("DEMO_USER_ID", "1")?;
+        let user_id = parse_env("DEMO_USER_ID", "9001")?;
         let order_size = parse_env("MM_ORDER_SIZE", "1")?;
         let max_position = parse_env("MM_MAX_POSITION", "100")?;
         let half_spread = parse_env("MM_HALF_SPREAD", "0.001")?;

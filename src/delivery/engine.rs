@@ -60,7 +60,7 @@ impl DeliveryConfig {
         let config = Self {
             rest_url: env_or("DELIVERY_REST_URL", "http://127.0.0.1:8080"),
             ws_url: env_or("DELIVERY_WS_URL", ""),
-            user_id: parse_env("DELIVERY_USER_ID", "1")?,
+            user_id: parse_env("DELIVERY_USER_ID", "9001")?,
             targets: parse_list_env("DELIVERY_TARGETS"),
             trading_enabled: parse_bool_env("DELIVERY_TRADING_ENABLED", false)?,
             leverage: parse_env("DELIVERY_LEVERAGE", "5")?,

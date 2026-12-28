@@ -91,7 +91,7 @@ impl OptionsConfig {
             max_expiries,
             expiry_horizon_ms,
             expiry_cutoff_ms,
-            user_id: parse_env("OPTIONS_USER_ID", "1")?,
+            user_id: parse_env("OPTIONS_USER_ID", "9003")?,
             order_size: parse_env("OPTIONS_ORDER_SIZE", "1")?,
             max_position: parse_env("OPTIONS_MAX_POSITION", "2")?,
             edge_bps: parse_env("OPTIONS_EDGE_BPS", "30")?,

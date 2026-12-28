@@ -103,7 +103,7 @@ impl SimConfig {
         let assets = parse_assets(&env_or("SIM_ASSETS", DEFAULT_ASSET_LIST))?;
         let config = Self {
             rest_url: env_or("SIM_REST_URL", "http://127.0.0.1:8080"),
-            user_id: parse_env("SIM_USER_ID", "2")?,
+            user_id: parse_env("SIM_USER_ID", "9002")?,
             assets,
             interval_ms: parse_env("SIM_INTERVAL_MS", "1000")?,
             trading_enabled: parse_bool_env("SIM_TRADING_ENABLED", true)?,
@@ -372,6 +372,8 @@ struct OpenOrderSnap {
     owner_id: Option<u64>,
     #[serde(default)]
     timestamp: Option<u64>,
+    #[serde(default, rename = "clientOrderId", alias = "client_order_id")]
+    client_order_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -380,7 +382,13 @@ struct OwnedOrder {
     price: String,
     sequence: u64,
     timestamp_ms: Option<u64>,
+    client_order_id: Option<String>,
 }
+
+/// Trade simulator client ids use this prefix; stale-order recovery must never
+/// cancel another order on the same account (for example a manually placed
+/// trader order that happens to share the configured user id).
+const TRADE_SIM_CLIENT_ID_PREFIX: &str = "trade-sim-";
 
 fn owned_open_orders(state: &StateView, user_id: u64) -> Vec<OwnedOrder> {
     state
@@ -395,12 +403,19 @@ fn owned_open_orders(state: &StateView, user_id: u64) -> Vec<OwnedOrder> {
                         .owner_id
                         .is_none_or(|owner_id| owner_id == user_id)
                 })
+                .filter(|item| {
+                    item.order
+                        .client_order_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with(TRADE_SIM_CLIENT_ID_PREFIX))
+                })
                 .filter(|item| !item.order.side.is_empty() && item.order.sequence > 0)
                 .map(|item| OwnedOrder {
                     side: item.order.side.clone(),
                     price: item.order.price.clone(),
                     sequence: item.order.sequence,
                     timestamp_ms: item.order.timestamp,
+                    client_order_id: item.order.client_order_id.clone(),
                 })
                 .collect()
         })
@@ -1102,15 +1117,19 @@ impl Bff {
         let rows: Vec<OpenOrderRow> = serde_json::from_value(value)?;
         let items = rows
             .into_iter()
-            .filter_map(|row| row.into_desk_order(user_id))
-            .map(|desk| OrderItemSnap {
-                order: OpenOrderSnap {
-                    side: desk.order.side,
-                    price: desk.order.price,
-                    sequence: desk.order.sequence,
-                    owner_id: desk.order.owner_id,
-                    timestamp: desk.order.timestamp,
-                },
+            .filter_map(|row| {
+                let client_order_id = row.client_order_id.clone();
+                let desk = row.into_desk_order(user_id)?;
+                Some(OrderItemSnap {
+                    order: OpenOrderSnap {
+                        side: desk.order.side,
+                        price: desk.order.price,
+                        sequence: desk.order.sequence,
+                        owner_id: desk.order.owner_id,
+                        timestamp: desk.order.timestamp,
+                        client_order_id,
+                    },
+                })
             })
             .collect();
         Ok(OrdersSnap { items })
@@ -3154,17 +3173,19 @@ mod tests {
     }
 
     #[test]
-    fn owned_open_orders_are_parsed_for_stale_order_recovery() {
+    fn owned_open_orders_only_recover_trade_sim_client_ids_on_the_bot_account() {
         let state: StateView = serde_json::from_value(json!({
             "orders": {
                 "items": [
-                    {"order": {"side": "Buy", "price": "1.2499", "sequence": 7, "owner_id": 2, "timestamp": 123}},
-                    {"order": {"side": "Sell", "price": "1.2518", "sequence": 8, "owner_id": 1}}
+                    {"order": {"side": "Buy", "price": "1.2499", "sequence": 7, "owner_id": 9002, "timestamp": 123, "clientOrderId": "trade-sim-spot-1-1"}},
+                    {"order": {"side": "Sell", "price": "1.2518", "sequence": 8, "owner_id": 9002, "clientOrderId": "manual-trader"}},
+                    {"order": {"side": "Sell", "price": "1.2519", "sequence": 9, "owner_id": 1, "clientOrderId": "trade-sim-spot-1-2"}},
+                    {"order": {"side": "Sell", "price": "1.2520", "sequence": 10, "owner_id": 9002}}
                 ]
             }
         }))
         .unwrap();
-        let orders = owned_open_orders(&state, 2);
+        let orders = owned_open_orders(&state, 9002);
         assert_eq!(
             orders,
             vec![OwnedOrder {
@@ -3172,6 +3193,7 @@ mod tests {
                 price: "1.2499".into(),
                 sequence: 7,
                 timestamp_ms: Some(123),
+                client_order_id: Some("trade-sim-spot-1-1".into()),
             }]
         );
     }
