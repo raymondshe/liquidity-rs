@@ -101,7 +101,7 @@ LIQUIDITY_LOG_LEVEL=info \
 cargo run --bin liquidity-rs
 ```
 
-Defaults are deliberately small: `1 GBP` per order and `100 GBP` maximum net position. The bot quotes a multi-level post-only ladder around the last trade or the current book mid.
+Defaults are deliberately small: `1 GBP` per order and `100 GBP` maximum net position. The bot quotes a multi-level post-only ladder around the last trade or the current book mid; `scripts/supervise-bots.sh` sets `MM_FALLBACK_FAIR_PRICE=1.3` for the empty-book quickstart GBP/USD target.
 
 Stop with `Ctrl-C`; the node cancels strategy orders but does not flatten inventory.
 

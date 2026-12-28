@@ -98,7 +98,8 @@ supervise() {
 }
 
 supervise spot-mm liquidity-rs.log \
-  env DEMO_USER_ID=9001 MM_TRADING_ENABLED=true LIQUIDITY_LOG_LEVEL=info \
+  env MM_FALLBACK_FAIR_PRICE="${MM_FALLBACK_FAIR_PRICE:-1.3}" \
+  DEMO_USER_ID=9001 MM_TRADING_ENABLED=true LIQUIDITY_LOG_LEVEL=info \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
