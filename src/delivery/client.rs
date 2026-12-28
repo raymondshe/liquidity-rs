@@ -3,10 +3,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, StatusCode};
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use super::model::{BackendsResponse, DeliverySide, DeliveryState};
+use super::model::{
+    BackendState, BackendsResponse, BookView, DeliverySide, DeliveryState, DepthView, DeskOrder,
+    EngineOrder, OrdersView, PerpState,
+};
+use crate::venue::model::OpenOrderRow;
 
 #[derive(Debug, Error)]
 pub enum DeliveryError {
@@ -127,6 +132,13 @@ pub struct BatchOrder {
     pub client_order_id: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct PublicBookResponse {
+    #[serde(default, alias = "market_seq")]
+    sequence: u64,
+    depth: DepthView,
+}
+
 #[derive(Clone, Debug)]
 pub struct DeliveryClient {
     client: Client,
@@ -172,19 +184,109 @@ impl DeliveryClient {
         Ok(serde_json::from_value(value)?)
     }
 
+    /// Compose the legacy state view from the public scoped endpoints now
+    /// that `/api/v1/state` is retired: backends catalogue for contract
+    /// metadata, `/api/v1/book` for depth, `/api/v1/perp/account` for the
+    /// delivery account/mark/positions and `/fapi/v1/openOrders` for the
+    /// owner-scoped resting orders.
     pub async fn state(&self, target: &str, depth: u16) -> Result<DeliveryState, DeliveryError> {
-        let response = self
-            .client
-            .get(self.url("/api/v1/state"))
-            .query(&[
-                ("target", target.to_string()),
-                ("depth", depth.to_string()),
-                ("user_id", self.user_id.to_string()),
-            ])
-            .send()
+        let backends = self.backends().await?;
+        let target_info = backends
+            .targets
+            .iter()
+            .find(|info| {
+                info.id.eq_ignore_ascii_case(target) || info.symbol.eq_ignore_ascii_case(target)
+            })
+            .cloned()
+            .ok_or_else(|| DeliveryError::Other(format!("unknown delivery target {target}")))?;
+        let backend = BackendState {
+            id: target_info.id.clone(),
+            symbol: target_info.symbol.clone(),
+            product: target_info.product.clone(),
+            phase: target_info.phase.clone(),
+            trading_status: target_info.trading_status.clone(),
+            price_tick: target_info.price_tick.clone(),
+            quantity_step: target_info.quantity_step.clone(),
+            delivery_contract: target_info.delivery_contract,
+            delivery_target: target_info.delivery_target,
+            delivery_expiry_ts: target_info.delivery_expiry_ts,
+            delivery_last_trade_ts: target_info.delivery_last_trade_ts,
+            delivery_settlement_ts: target_info.delivery_settlement_ts,
+            delivery_multiplier: target_info.delivery_multiplier.clone(),
+            delivery_display_alias: target_info.delivery_display_alias.clone(),
+            cutoff_time: target_info.cutoff_time,
+            order_wait_ms: target_info.order_wait_ms,
+        };
+        let book_value = self
+            .get_value(
+                "/api/v1/book",
+                &[
+                    ("target", target.to_string()),
+                    ("limit", depth.max(1).to_string()),
+                ],
+            )
             .await?;
-        let value = Self::decode_value(response).await?;
-        Ok(serde_json::from_value(value)?)
+        let book: PublicBookResponse = serde_json::from_value(book_value)?;
+        let perp_value = self
+            .get_value(
+                "/api/v1/perp/account",
+                &[
+                    ("target", target.to_string()),
+                    ("user_id", self.user_id.to_string()),
+                ],
+            )
+            .await?;
+        let perp: PerpState = serde_json::from_value(perp_value)?;
+        let order_symbol = if target_info.symbol.is_empty() {
+            target.to_string()
+        } else {
+            target_info.symbol.clone()
+        };
+        let orders_value = self
+            .get_value(
+                "/fapi/v1/openOrders",
+                &[
+                    ("symbol", order_symbol),
+                    ("userId", self.user_id.to_string()),
+                ],
+            )
+            .await?;
+        let rows: Vec<OpenOrderRow> = serde_json::from_value(orders_value)?;
+        let items: Vec<DeskOrder> = rows
+            .into_iter()
+            .filter_map(|row| row.into_desk_order(self.user_id))
+            .map(|desk| DeskOrder {
+                order: EngineOrder {
+                    side: desk.order.side,
+                    price: desk.order.price,
+                    volume: desk.order.volume,
+                    sequence: desk.order.sequence,
+                    owner_id: desk.order.owner_id,
+                    timestamp: desk.order.timestamp,
+                },
+            })
+            .collect();
+        let total = items.len() as u64;
+        Ok(DeliveryState {
+            backend,
+            symbol: None,
+            book: Some(BookView {
+                sequence: book.sequence,
+                last_trade_price: None,
+                depth: book.depth,
+            }),
+            orders: Some(OrdersView { total, items }),
+            perp: Some(perp),
+        })
+    }
+
+    async fn get_value(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Value, DeliveryError> {
+        let response = self.client.get(self.url(path)).query(query).send().await?;
+        Self::decode_value(response).await
     }
 
     #[allow(clippy::too_many_arguments)]

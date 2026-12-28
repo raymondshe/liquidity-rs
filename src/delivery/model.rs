@@ -54,23 +54,23 @@ pub struct TargetInfo {
     pub price_tick: Option<String>,
     #[serde(default)]
     pub quantity_step: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_contract")]
     pub delivery_contract: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_target")]
     pub delivery_target: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_expiry_ts")]
     pub delivery_expiry_ts: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_last_trade_ts")]
     pub delivery_last_trade_ts: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_settlement_ts")]
     pub delivery_settlement_ts: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_multiplier")]
     pub delivery_multiplier: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_display_alias")]
     pub delivery_display_alias: Option<String>,
     #[serde(default, alias = "cutoffTime")]
     pub cutoff_time: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "orderWaitMs")]
     pub order_wait_ms: Option<u64>,
 }
 
@@ -110,23 +110,23 @@ pub struct BackendState {
     pub price_tick: Option<String>,
     #[serde(default)]
     pub quantity_step: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_contract")]
     pub delivery_contract: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_target")]
     pub delivery_target: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_expiry_ts")]
     pub delivery_expiry_ts: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_last_trade_ts")]
     pub delivery_last_trade_ts: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_settlement_ts")]
     pub delivery_settlement_ts: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_multiplier")]
     pub delivery_multiplier: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "delivery_display_alias")]
     pub delivery_display_alias: Option<String>,
     #[serde(default, alias = "cutoffTime")]
     pub cutoff_time: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "orderWaitMs")]
     pub order_wait_ms: Option<u64>,
 }
 

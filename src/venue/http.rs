@@ -1,13 +1,16 @@
 use std::time::Duration;
 
 use reqwest::{Client, StatusCode};
+use rust_decimal::Decimal;
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use super::model::{
-    AmendOrderRequest, AssetsResponse, CancelOrderRequest, ErrorEnvelope, EventId, EventsResponse,
-    NewLimitOrder, OrderIntentResponse, PlaceBatchOutcome, PlaceBatchRequest, PlaceOrderRequest,
-    StateResponse, WriteResponse,
+    AmendOrderRequest, AssetsResponse, BookView, CancelOrderRequest, DepthView, DeskOrder,
+    ErrorEnvelope, EventId, EventsResponse, NewLimitOrder, OpenOrderRow, OrderIntentResponse,
+    OrdersView, PlaceBatchOutcome, PlaceBatchRequest, PlaceOrderRequest, PublicBackendsResponse,
+    PublicBookResponse, PublicCatalogResponse, PublicTarget, StateResponse, SymbolConfig,
+    SymbolView, WriteResponse,
 };
 
 #[derive(Debug, Error)]
@@ -24,6 +27,8 @@ pub enum VenueError {
     },
     #[error("venue returned invalid JSON: {0}")]
     InvalidJson(#[from] serde_json::Error),
+    #[error("venue catalogue missing target {0}")]
+    MissingTarget(String),
 }
 
 #[derive(Clone)]
@@ -63,21 +68,173 @@ impl DemoHttpClient {
         self.user_id
     }
 
+    /// Compose the legacy state view from the public scoped endpoints: the
+    /// combined `/api/v1/state` route is retired. Metadata comes from the
+    /// sanitized backends catalogue and each product's public exchange info,
+    /// the book from `/api/v1/book`, own open orders from the owner-scoped
+    /// openOrders endpoint and perp/delivery accounts from `/api/v1/perp/account`.
     pub async fn state(&self, depth: u16) -> Result<StateResponse, VenueError> {
-        self.get(
-            "/demo/api/state",
-            &[
-                ("depth", depth.to_string()),
-                ("target", self.target.clone()),
-                ("user_id", self.user_id.to_string()),
-            ],
-        )
-        .await
+        let backends: PublicBackendsResponse = self.get("/api/v1/backends", &[]).await?;
+        let target = backends
+            .targets
+            .into_iter()
+            .find(|target| {
+                (!target.id.is_empty() && target.id.eq_ignore_ascii_case(&self.target))
+                    || (!target.target_id.is_empty()
+                        && target.target_id.eq_ignore_ascii_case(&self.target))
+                    || (!target.symbol.is_empty()
+                        && target.symbol.eq_ignore_ascii_case(&self.target))
+            })
+            .ok_or_else(|| VenueError::MissingTarget(self.target.clone()))?;
+        let product = target.product.clone();
+        let symbol = self.symbol_view(&target, &product).await?;
+        let book: PublicBookResponse = self
+            .get(
+                "/api/v1/book",
+                &[
+                    ("target", self.target.clone()),
+                    ("limit", depth.max(1).to_string()),
+                ],
+            )
+            .await?;
+        let orders = self.open_orders(&target, &product).await?;
+        let perp = if product.eq_ignore_ascii_case("perpetual")
+            || product.eq_ignore_ascii_case("delivery")
+        {
+            Some(
+                self.get(
+                    "/api/v1/perp/account",
+                    &[
+                        ("target", self.target.clone()),
+                        ("user_id", self.user_id.to_string()),
+                    ],
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let spread = book_spread(&book.depth);
+        Ok(StateResponse {
+            product,
+            symbol,
+            book: BookView {
+                sequence: book.sequence,
+                spread,
+                last_trade_price: None,
+                depth: book.depth,
+            },
+            orders,
+            perp,
+        })
+    }
+
+    async fn symbol_view(
+        &self,
+        target: &PublicTarget,
+        product: &str,
+    ) -> Result<SymbolView, VenueError> {
+        let path = if product.eq_ignore_ascii_case("perpetual") {
+            "/fapi/v1/exchangeInfo"
+        } else {
+            "/api/v3/exchangeInfo"
+        };
+        let symbol = if !target.symbol.is_empty() {
+            target.symbol.clone()
+        } else {
+            self.target.clone()
+        };
+        let catalog: PublicCatalogResponse = self.get(path, &[("symbol", symbol.clone())]).await?;
+        let row = catalog
+            .symbols
+            .into_iter()
+            .find(|row| {
+                (!target.symbol.is_empty() && row.symbol.eq_ignore_ascii_case(&target.symbol))
+                    || row
+                        .target_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&self.target))
+                    || row.symbol.eq_ignore_ascii_case(&self.target)
+            })
+            .ok_or_else(|| VenueError::MissingTarget(self.target.clone()))?;
+        let price_tick = if row.price_tick.trim().is_empty() {
+            target.price_tick.clone().unwrap_or_default()
+        } else {
+            row.price_tick
+        };
+        let base_lot = if row.quantity_step.trim().is_empty() {
+            target.quantity_step.clone().unwrap_or_default()
+        } else {
+            row.quantity_step
+        };
+        let price_decimals = row.price_decimals.or(target.price_decimals).unwrap_or(0);
+        Ok(SymbolView {
+            config: SymbolConfig {
+                symbol_id: row.symbol_id.unwrap_or(0),
+                base_asset: super::model::Asset {
+                    code: row.base_asset,
+                    class: row.base_asset_class.unwrap_or_default(),
+                    decimals: row.base_asset_precision.unwrap_or(0),
+                },
+                quote_asset: super::model::Asset {
+                    code: row.quote_asset,
+                    class: row.quote_asset_class.unwrap_or_default(),
+                    decimals: row.quote_asset_precision.unwrap_or(0),
+                },
+                price_decimals,
+                price_tick,
+                base_lot,
+                fee_asset_policy: row.fee_asset_policy.unwrap_or_default(),
+                stp: None,
+            },
+            locked: false,
+        })
+    }
+
+    async fn open_orders(
+        &self,
+        target: &PublicTarget,
+        product: &str,
+    ) -> Result<OrdersView, VenueError> {
+        let path = if product.eq_ignore_ascii_case("spot") {
+            "/api/v3/openOrders"
+        } else if product.eq_ignore_ascii_case("perpetual")
+            || product.eq_ignore_ascii_case("delivery")
+        {
+            "/fapi/v1/openOrders"
+        } else {
+            return Ok(OrdersView {
+                total: 0,
+                truncated: false,
+                items: Vec::new(),
+            });
+        };
+        let symbol = if !target.symbol.is_empty() {
+            target.symbol.clone()
+        } else {
+            self.target.clone()
+        };
+        let rows: Vec<OpenOrderRow> = self
+            .get(
+                path,
+                &[("symbol", symbol), ("userId", self.user_id.to_string())],
+            )
+            .await?;
+        let items: Vec<DeskOrder> = rows
+            .into_iter()
+            .filter_map(|row| row.into_desk_order(self.user_id))
+            .collect();
+        let total = items.len() as u64;
+        Ok(OrdersView {
+            total,
+            truncated: false,
+            items,
+        })
     }
 
     pub async fn assets(&self) -> Result<AssetsResponse, VenueError> {
         self.get(
-            "/demo/api/assets",
+            "/api/v1/assets",
             &[
                 ("target", self.target.clone()),
                 ("user_id", self.user_id.to_string()),
@@ -88,7 +245,7 @@ impl DemoHttpClient {
 
     pub async fn place_limit(&self, order: NewLimitOrder) -> Result<WriteResponse, VenueError> {
         let request = PlaceOrderRequest::new(self.target.clone(), self.user_id, order);
-        self.post("/demo/api/orders", &request).await
+        self.post("/api/v1/orders", &request).await
     }
 
     /// Places a same-target ladder in one ledger/engine batch entry. The BFF
@@ -105,7 +262,7 @@ impl DemoHttpClient {
         let request = PlaceBatchRequest { orders };
         let response = self
             .client
-            .post(format!("{}/demo/api/orders/batch", self.base_url))
+            .post(format!("{}/api/v1/orders/batch", self.base_url))
             .header("X-Demo-Action", "submit")
             .json(&request)
             .send()
@@ -155,7 +312,7 @@ impl DemoHttpClient {
             sequence,
             client_request_id,
         };
-        self.post("/demo/api/orders/cancel", &request).await
+        self.post("/api/v1/orders/cancel", &request).await
     }
 
     pub async fn amend(
@@ -177,12 +334,12 @@ impl DemoHttpClient {
             new_volume,
             client_request_id,
         };
-        self.post("/demo/api/orders/amend", &request).await
+        self.post("/api/v1/orders/amend", &request).await
     }
 
     pub async fn order_intent(&self, intent_id: &str) -> Result<OrderIntentResponse, VenueError> {
         self.get(
-            &format!("/demo/api/orders/{intent_id}"),
+            &format!("/api/v1/orders/{intent_id}"),
             &[("target", self.target.clone())],
         )
         .await
@@ -201,7 +358,7 @@ impl DemoHttpClient {
             query.push(("after_log_index", after.log_index.to_string()));
             query.push(("after_ordinal", after.ordinal.to_string()));
         }
-        self.get("/demo/api/events", &query).await
+        self.get("/api/v1/events", &query).await
     }
 
     async fn get<T: DeserializeOwned>(
@@ -248,6 +405,20 @@ impl DemoHttpClient {
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+fn book_spread(depth: &DepthView) -> Option<String> {
+    let bid = depth
+        .bids
+        .iter()
+        .filter_map(|level| level.price.parse::<Decimal>().ok())
+        .max()?;
+    let ask = depth
+        .asks
+        .iter()
+        .filter_map(|level| level.price.parse::<Decimal>().ok())
+        .min()?;
+    (ask > bid).then(|| (ask - bid).normalize().to_string())
 }
 
 #[cfg(test)]
@@ -344,7 +515,7 @@ mod tests {
         server.await.unwrap();
         let requests = requests.lock().unwrap();
         let request = requests.first().unwrap();
-        assert!(request.starts_with("POST /demo/api/orders/batch"));
+        assert!(request.starts_with("POST /api/v1/orders/batch"));
         assert!(
             request
                 .to_ascii_lowercase()

@@ -12,17 +12,12 @@ use super::model::{
 use serde::Deserialize;
 
 #[derive(Deserialize)]
-struct VenueState {
-    #[serde(default)]
-    book: Option<VenueBook>,
-}
-
-#[derive(Deserialize)]
 struct VenueBook {
+    #[serde(default)]
     depth: VenueDepth,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct VenueDepth {
     #[serde(default)]
     bids: Vec<VenueLevel>,
@@ -117,19 +112,12 @@ impl OptionsClient {
     /// Live contract book best bid/ask. The chain `bid`/`ask` fields are the
     /// pricer's theoretical quotes, not the matching-engine book.
     pub async fn best_bid_ask(&self, symbol: &str) -> Result<(Decimal, Decimal), OptionsError> {
-        let state: VenueState = self
+        let book: VenueBook = self
             .get(
-                "/demo/api/state",
-                &[
-                    ("depth", "5".to_string()),
-                    ("target", symbol.to_string()),
-                    ("user_id", self.user_id.to_string()),
-                ],
+                "/api/v1/book",
+                &[("limit", "5".to_string()), ("target", symbol.to_string())],
             )
             .await?;
-        let Some(book) = state.book else {
-            return Ok((Decimal::ZERO, Decimal::ZERO));
-        };
         let bid = book
             .depth
             .bids
@@ -353,7 +341,7 @@ impl OptionsClient {
         });
         let response = self
             .client
-            .post(format!("{}/demo/api/wallet/transfer", self.base_url))
+            .post(format!("{}/api/v1/wallet/transfer", self.base_url))
             .json(&body)
             .header("X-Demo-Action", "submit")
             .send()

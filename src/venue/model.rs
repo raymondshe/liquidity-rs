@@ -124,13 +124,13 @@ pub struct BookView {
     pub depth: DepthView,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DepthView {
     pub bids: Vec<DepthLevel>,
     pub asks: Vec<DepthLevel>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DepthLevel {
     pub price: String,
     pub volume: String,
@@ -357,6 +357,174 @@ pub struct EventsResponse {
     pub oldest_event_id: Option<EventId>,
     pub last_event_id: Option<EventId>,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct PublicBackendsResponse {
+    #[serde(default)]
+    pub targets: Vec<PublicTarget>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicTarget {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub target_id: String,
+    #[serde(default)]
+    pub symbol: String,
+    #[serde(default)]
+    pub product: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub trading_status: String,
+    #[serde(default)]
+    pub price_tick: Option<String>,
+    #[serde(default)]
+    pub quantity_step: Option<String>,
+    #[serde(default)]
+    pub price_decimals: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct PublicBookResponse {
+    #[serde(default)]
+    pub product: String,
+    #[serde(default, alias = "market_seq")]
+    pub sequence: u64,
+    #[serde(default)]
+    pub depth: DepthView,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicCatalogSymbol {
+    #[serde(default)]
+    pub symbol: String,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub symbol_id: Option<u64>,
+    #[serde(default)]
+    pub base_asset: String,
+    #[serde(default)]
+    pub base_asset_class: Option<String>,
+    #[serde(default)]
+    pub base_asset_precision: Option<u32>,
+    #[serde(default)]
+    pub quote_asset: String,
+    #[serde(default)]
+    pub quote_asset_class: Option<String>,
+    #[serde(default)]
+    pub quote_asset_precision: Option<u32>,
+    #[serde(default)]
+    pub price_decimals: Option<u32>,
+    #[serde(default)]
+    pub price_tick: String,
+    #[serde(default)]
+    pub quantity_step: String,
+    #[serde(default)]
+    pub fee_asset_policy: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PublicCatalogResponse {
+    #[serde(default)]
+    pub symbols: Vec<PublicCatalogSymbol>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenOrderRow {
+    #[serde(default)]
+    pub order_id: Option<u64>,
+    #[serde(default)]
+    pub client_order_id: Option<String>,
+    #[serde(default)]
+    pub price: String,
+    #[serde(default)]
+    pub orig_qty: String,
+    #[serde(default)]
+    pub side: String,
+    #[serde(default)]
+    pub time: Option<u64>,
+    #[serde(default)]
+    pub update_time: Option<u64>,
+    #[serde(default, rename = "type")]
+    pub order_type: Option<String>,
+    #[serde(default)]
+    pub desk: Option<OpenOrderDesk>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OpenOrderDesk {
+    #[serde(default)]
+    pub order: Option<EngineOrder>,
+}
+
+impl OpenOrderRow {
+    pub fn into_desk_order(self, user_id: u64) -> Option<DeskOrder> {
+        let timestamp = self.update_time.or(self.time);
+        if let Some(mut order) = self.desk.and_then(|desk| desk.order) {
+            if order.sequence == 0 {
+                order.sequence = self.order_id.unwrap_or(0);
+            }
+            if order.side.is_empty() {
+                order.side = normalize_order_side(&self.side);
+            }
+            if order.price.is_empty() {
+                order.price = self.price;
+            }
+            if order.volume.is_empty() {
+                order.volume = self.orig_qty.clone();
+            }
+            if order.owner_id.is_none() {
+                order.owner_id = Some(user_id);
+            }
+            if order.timestamp.is_none() {
+                order.timestamp = timestamp;
+            }
+            if order.requested_volume.is_none() && !self.orig_qty.is_empty() {
+                order.requested_volume = Some(self.orig_qty);
+            }
+            return (order.sequence > 0).then_some(DeskOrder { order });
+        }
+        let sequence = self.order_id?;
+        if sequence == 0 || self.price.is_empty() || self.orig_qty.is_empty() {
+            return None;
+        }
+        let side = normalize_order_side(&self.side);
+        if side.is_empty() {
+            return None;
+        }
+        let post_only = self.order_type.as_deref() == Some("LIMIT_MAKER");
+        Some(DeskOrder {
+            order: EngineOrder {
+                live: "Limit".to_string(),
+                side,
+                price: self.price,
+                volume: self.orig_qty.clone(),
+                sequence,
+                tif: None,
+                volume_unit: "base".to_string(),
+                post_only,
+                owner_id: Some(user_id),
+                requested_volume: Some(self.orig_qty),
+                requested_volume_unit: Some("base".to_string()),
+                timestamp,
+            },
+        })
+    }
+}
+
+pub fn normalize_order_side(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "buy" => "Buy".to_string(),
+        "sell" => "Sell".to_string(),
+        _ => value.trim().to_string(),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

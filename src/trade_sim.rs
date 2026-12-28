@@ -9,6 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -23,6 +24,7 @@ use tokio::time::MissedTickBehavior;
 use crate::{
     options::model::{ExchangeInfo, OptionSymbol},
     recovery::{RecoveryBackoff, RecoveryGate},
+    venue::model::OpenOrderRow,
     venue_write_lock::{VenueWriteLock, default_venue_lock_path},
 };
 
@@ -279,9 +281,17 @@ struct StateView {
 #[serde(rename_all = "camelCase")]
 struct BackendSnap {
     #[serde(default)]
+    symbol: String,
+    #[serde(default)]
+    product: String,
+    #[serde(default)]
     phase: String,
     #[serde(default, alias = "trading_status")]
     trading_status: String,
+    #[serde(default)]
+    price_tick: String,
+    #[serde(default)]
+    quantity_step: String,
     #[serde(default, alias = "cutoff_time")]
     cutoff_time: Option<u64>,
     #[serde(default, alias = "delivery_last_trade_ts")]
@@ -805,6 +815,81 @@ fn json_id(value: &Value) -> Option<String> {
         .or_else(|| value.as_u64().map(|id| id.to_string()))
 }
 
+fn target_row(backends: &Value, target: &str, symbol_hint: Option<&str>) -> Result<Value> {
+    backends
+        .get("targets")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter().find(|row| {
+                ["id", "targetId", "symbol"].iter().any(|key| {
+                    row.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| value.eq_ignore_ascii_case(target))
+                }) || symbol_hint.is_some_and(|symbol| {
+                    row.get("symbol")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| value.eq_ignore_ascii_case(symbol))
+                })
+            })
+        })
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("target {target} missing from /api/v1/backends"))
+}
+
+fn exchange_info_pair(value: &Value, symbol: &str, target: &str) -> Result<(String, String)> {
+    let row = value
+        .get("symbols")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter().find(|row| {
+                row.get("symbol")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(symbol))
+                    || row
+                        .get("targetId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| value.eq_ignore_ascii_case(target))
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("symbol {symbol} missing from exchangeInfo"))?;
+    let base = row
+        .get("baseAsset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("baseAsset missing for {symbol}"))?;
+    let quote = row
+        .get("quoteAsset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("quoteAsset missing for {symbol}"))?;
+    Ok((base.to_string(), quote.to_string()))
+}
+
+fn delivery_contract_pair(value: &Value, target: &str, symbol: &str) -> Result<(String, String)> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("delivery contracts response is not an array"))?;
+    let row = rows
+        .iter()
+        .find(|row| {
+            ["id", "targetId", "symbol"].iter().any(|key| {
+                row.get(*key).and_then(Value::as_str).is_some_and(|value| {
+                    value.eq_ignore_ascii_case(target) || value.eq_ignore_ascii_case(symbol)
+                })
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("delivery contract {target} missing"))?;
+    let base = row
+        .get("baseAsset")
+        .or_else(|| row.get("base"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("base asset missing for {target}"))?;
+    let quote = row
+        .get("quoteAsset")
+        .or_else(|| row.get("quote"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("quote asset missing for {target}"))?;
+    Ok((base.to_string(), quote.to_string()))
+}
+
 fn extract_option_state(value: &Value) -> Option<&str> {
     value
         .get("state")
@@ -817,6 +902,8 @@ fn extract_option_state(value: &Value) -> Option<&str> {
 struct Bff {
     client: Client,
     base_url: String,
+    backends_cache: Arc<Mutex<Option<(Instant, Value)>>>,
+    asset_pairs: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
 impl Bff {
@@ -831,6 +918,8 @@ impl Bff {
         Ok(Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
+            backends_cache: Arc::new(Mutex::new(None)),
+            asset_pairs: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -888,16 +977,143 @@ impl Bff {
         Self::decode(response).await
     }
 
+    /// Compose the legacy state view from the public scoped endpoints. The
+    /// combined state endpoint is retired, so this reads the backends
+    /// catalogue, the public depth snapshot, and (for perp/delivery) the
+    /// owner-scoped perp account endpoint.
     async fn state(&self, target: &str, depth: u16, user_id: u64) -> Result<StateView> {
-        self.get_typed(
-            "/demo/api/state",
-            &[
-                ("depth", depth.to_string()),
-                ("target", target.to_string()),
-                ("user_id", user_id.to_string()),
-            ],
-        )
-        .await
+        let backends = self.backends().await?;
+        let target_row = target_row(&backends, target, None)?;
+        let backend: BackendSnap = serde_json::from_value(target_row.clone())?;
+        let (base_asset, quote_asset) = self.asset_pair(target, &backend).await?;
+        let product = backend.product.to_ascii_lowercase();
+        let book_value = self
+            .get_value(
+                "/api/v1/book",
+                &[
+                    ("target", target.to_string()),
+                    ("limit", depth.max(1).to_string()),
+                ],
+            )
+            .await?;
+        let book: BookSnap = serde_json::from_value(book_value)?;
+        let perp = if product == "perpetual" || product == "delivery" {
+            let value = self
+                .get_value(
+                    "/api/v1/perp/account",
+                    &[
+                        ("target", target.to_string()),
+                        ("user_id", user_id.to_string()),
+                    ],
+                )
+                .await?;
+            Some(serde_json::from_value::<PerpStateSnap>(value)?)
+        } else {
+            None
+        };
+        Ok(StateView {
+            symbol: Some(SymbolState {
+                config: SymbolConfigState {
+                    price_tick: backend.price_tick.clone(),
+                    base_lot: backend.quantity_step.clone(),
+                    quote_asset: Some(AssetCode { code: quote_asset }),
+                    base_asset: Some(AssetCode { code: base_asset }),
+                },
+            }),
+            book: Some(book),
+            orders: None,
+            backend: Some(backend),
+            perp,
+        })
+    }
+
+    async fn asset_pair(&self, target: &str, backend: &BackendSnap) -> Result<(String, String)> {
+        let symbol = if backend.symbol.is_empty() {
+            target.to_string()
+        } else {
+            backend.symbol.clone()
+        };
+        let key = format!("{}:{symbol}", backend.product.to_ascii_lowercase());
+        if let Some(pair) = self
+            .asset_pairs
+            .lock()
+            .expect("asset pair cache poisoned")
+            .get(&key)
+            .cloned()
+        {
+            return Ok(pair);
+        }
+        let product = backend.product.to_ascii_lowercase();
+        let pair = match product.as_str() {
+            "spot" => {
+                let value = self
+                    .get_value("/api/v3/exchangeInfo", &[("symbol", symbol.clone())])
+                    .await?;
+                exchange_info_pair(&value, &symbol, target)?
+            }
+            "perpetual" => {
+                let value = self
+                    .get_value("/fapi/v1/exchangeInfo", &[("symbol", symbol.clone())])
+                    .await?;
+                exchange_info_pair(&value, &symbol, target)?
+            }
+            "delivery" => {
+                let value = self.get_value("/delivery/v1/contracts", &[]).await?;
+                delivery_contract_pair(&value, target, &symbol)?
+            }
+            "options" => {
+                let value = self
+                    .get_value("/options/v1/contract", &[("symbol", symbol.clone())])
+                    .await?;
+                let quote = value
+                    .get("quoteAsset")
+                    .and_then(Value::as_str)
+                    .unwrap_or("USD")
+                    .to_string();
+                ("OPTION".to_string(), quote)
+            }
+            other => bail!("unsupported product {other} for {target}"),
+        };
+        self.asset_pairs
+            .lock()
+            .expect("asset pair cache poisoned")
+            .insert(key, pair.clone());
+        Ok(pair)
+    }
+
+    async fn open_orders(&self, target: &str, user_id: u64) -> Result<OrdersSnap> {
+        let backends = self.backends().await?;
+        let target_row = target_row(&backends, target, None)?;
+        let backend: BackendSnap = serde_json::from_value(target_row.clone())?;
+        let product = backend.product.to_ascii_lowercase();
+        let path = match product.as_str() {
+            "spot" => "/api/v3/openOrders",
+            "perpetual" | "delivery" => "/fapi/v1/openOrders",
+            _ => return Ok(OrdersSnap::default()),
+        };
+        let symbol = if backend.symbol.is_empty() {
+            target.to_string()
+        } else {
+            backend.symbol.clone()
+        };
+        let value = self
+            .get_value(path, &[("symbol", symbol), ("userId", user_id.to_string())])
+            .await?;
+        let rows: Vec<OpenOrderRow> = serde_json::from_value(value)?;
+        let items = rows
+            .into_iter()
+            .filter_map(|row| row.into_desk_order(user_id))
+            .map(|desk| OrderItemSnap {
+                order: OpenOrderSnap {
+                    side: desk.order.side,
+                    price: desk.order.price,
+                    sequence: desk.order.sequence,
+                    owner_id: desk.order.owner_id,
+                    timestamp: desk.order.timestamp,
+                },
+            })
+            .collect();
+        Ok(OrdersSnap { items })
     }
 
     async fn exchange_info(&self) -> Result<ExchangeInfo> {
@@ -905,13 +1121,25 @@ impl Bff {
     }
 
     async fn backends(&self) -> Result<Value> {
-        self.get_value("/api/v1/backends", &[]).await
+        if let Some((at, value)) = self
+            .backends_cache
+            .lock()
+            .expect("backends cache poisoned")
+            .as_ref()
+            && at.elapsed() < Duration::from_millis(500)
+        {
+            return Ok(value.clone());
+        }
+        let value = self.get_value("/api/v1/backends", &[]).await?;
+        *self.backends_cache.lock().expect("backends cache poisoned") =
+            Some((Instant::now(), value.clone()));
+        Ok(value)
     }
 
     async fn perp_position(&self, target: &str, user_id: u64) -> Result<Decimal> {
         let value = self
             .get_value(
-                "/demo/api/perp/positions",
+                "/api/v1/perp/positions",
                 &[
                     ("target", target.to_string()),
                     ("user_id", user_id.to_string()),
@@ -988,7 +1216,7 @@ impl Bff {
     async fn asset_free(&self, target: &str, user_id: u64, asset: &str) -> Result<Decimal> {
         let value = self
             .get_value(
-                "/demo/api/assets",
+                "/api/v1/assets",
                 &[
                     ("target", target.to_string()),
                     ("user_id", user_id.to_string()),
@@ -1023,7 +1251,7 @@ impl Bff {
             "amount": fmt_decimal(amount),
             "client_transfer_id": client_transfer_id,
         });
-        self.post_value("/demo/api/wallet/transfer", &body).await?;
+        self.post_value("/api/v1/wallet/transfer", &body).await?;
         Ok(())
     }
 
@@ -1042,7 +1270,7 @@ impl Bff {
             "amount": fmt_decimal(amount),
             "client_transfer_id": client_transfer_id,
         });
-        self.post_value("/demo/api/wallet/transfer", &body).await?;
+        self.post_value("/api/v1/wallet/transfer", &body).await?;
         Ok(())
     }
 
@@ -1076,7 +1304,7 @@ impl Bff {
             body["leverage"] = json!(leverage);
             body["reduce_only"] = json!(reduce_only);
         }
-        let response = self.post_value("/demo/api/orders", &body).await?;
+        let response = self.post_value("/api/v1/orders", &body).await?;
         if let Some(error) = response.get("error").and_then(Value::as_str) {
             bail!("order rejected: {error}");
         }
@@ -1096,7 +1324,7 @@ impl Bff {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
         {
-            format!("/demo/api/orders/{intent_id}?target={target}")
+            format!("/api/v1/orders/{intent_id}?target={target}")
         } else if response.get("sequence").is_some() {
             let filled = response
                 .get("events")
@@ -1171,7 +1399,7 @@ impl Bff {
             "taker_fee_rate": "0",
             "client_order_id": client_order_id,
         });
-        let response = self.post_value("/demo/api/orders", &body).await?;
+        let response = self.post_value("/api/v1/orders", &body).await?;
         if let Some(error) = response.get("error").and_then(Value::as_str) {
             bail!("maker order rejected: {error}");
         }
@@ -1185,7 +1413,7 @@ impl Bff {
                     .get("intent_id")
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
-                    .map(|intent_id| format!("/demo/api/orders/{intent_id}?target={target}"))
+                    .map(|intent_id| format!("/api/v1/orders/{intent_id}?target={target}"))
             });
         let mut state = response
             .get("state")
@@ -1239,7 +1467,7 @@ impl Bff {
             "sequence": sequence,
             "client_request_id": format!("trade-sim-cancel-{}-{sequence}", now_ms()),
         });
-        self.post_value("/demo/api/orders/cancel", &body).await?;
+        self.post_value("/api/v1/orders/cancel", &body).await?;
         Ok(())
     }
 
@@ -1540,16 +1768,19 @@ impl Simulator {
             }
         }
         for target in targets {
-            let state = match self
-                .bff
-                .state(&target, config.book_depth, config.user_id)
-                .await
-            {
-                Ok(state) => state,
+            let orders = match self.bff.open_orders(&target, config.user_id).await {
+                Ok(orders) => orders,
                 Err(error) => {
                     debug!("trade sim stale order scan {target} failed: {error}");
                     continue;
                 }
+            };
+            let state = StateView {
+                symbol: None,
+                book: None,
+                orders: Some(orders),
+                backend: None,
+                perp: None,
             };
             let stale = owned_open_orders(&state, config.user_id);
             if stale.is_empty() {
