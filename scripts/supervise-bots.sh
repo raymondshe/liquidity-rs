@@ -125,6 +125,17 @@ supervise perp-mm liquidity-rs-perp.log \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
+# Perpetual scalper on the funded market-maker account 1000. It keeps tight
+# passive entries around the mark and exits with reduce-only take-profit/IOC.
+supervise perp-scalp liquidity-rs-perp-scalp.log \
+  env DEMO_USER_ID=1000 DEMO_TARGET=btcusdt-perp MM_STRATEGY=scalp MM_TRADING_ENABLED=true \
+  SCALP_ORDER_SIZE=0.001 SCALP_MAX_POSITION=0.02 SCALP_HALF_SPREAD_BPS=0.5 \
+  SCALP_TAKE_PROFIT_BPS=1.5 SCALP_STOP_LOSS_BPS=3.0 SCALP_MAX_HOLD_MS=5000 \
+  SCALP_REFRESH_MS=200 SCALP_COOLDOWN_MS=500 SCALP_LEVERAGE=5 \
+  LIQUIDITY_LOG_LEVEL=info \
+  ./target/debug/liquidity-rs &
+PIDS+=("$!")
+
 supervise delivery-mm delivery-mm.log \
   env DELIVERY_REST_URL=http://127.0.0.1:8080 DELIVERY_USER_ID=9001 \
   DELIVERY_TRADING_ENABLED=true DELIVERY_ORDER_SIZE=1 DELIVERY_MAX_POSITION=10 \

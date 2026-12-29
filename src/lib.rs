@@ -5,6 +5,7 @@ pub mod options;
 pub mod quoting;
 pub mod recovery;
 pub mod reference;
+pub mod scalper;
 pub mod strategy;
 pub mod trade_sim;
 pub mod venue;

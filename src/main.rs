@@ -21,9 +21,10 @@ use liquidity_rs::{
         factories::{DemoDataClientFactory, DemoExecutionClientFactory},
         instrument::{instrument_from_config, is_perpetual},
     },
-    config::Config,
+    config::{Config, StrategyMode},
     quoting::{MarginConfig, QuoteConfig},
     reference::ReferencePrice,
+    scalper::{PerpScalper, ScalpStrategyConfig},
     strategy::{SpotMarketMaker, SpotMarketMakerConfig},
     venue::{
         http::DemoHttpClient,
@@ -55,6 +56,13 @@ async fn main() -> Result<()> {
         }
     };
     let perpetual = is_perpetual(&state.product);
+    if config.strategy == StrategyMode::Scalp && !perpetual {
+        bail!(
+            "MM_STRATEGY=scalp requires a perpetual target; {} is {}",
+            config.venue.target,
+            state.product
+        );
+    }
     let market_session = state.market_session.clone();
     let market_open = Arc::new(AtomicBool::new(market_session.open));
     if market_session.market_hours.is_some() {
@@ -135,9 +143,11 @@ async fn main() -> Result<()> {
         cancel_stale_orders(&bootstrap).await;
     }
 
+    let quote_tick: Decimal = state.symbol.config.price_tick.parse()?;
+    let quote_lot: Decimal = state.symbol.config.base_lot.parse()?;
     let quote = QuoteConfig {
-        tick: state.symbol.config.price_tick.parse()?,
-        lot: state.symbol.config.base_lot.parse()?,
+        tick: quote_tick,
+        lot: quote_lot,
         order_size: config.market_maker.order_size,
         max_position: config.market_maker.max_position,
         half_spread: config.market_maker.half_spread,
@@ -150,72 +160,91 @@ async fn main() -> Result<()> {
             leverage: Decimal::from(10),
         }),
     };
-    let mut strategy_config =
-        SpotMarketMakerConfig::new(instrument_id, quote, config.market_maker.trading_enabled);
-    strategy_config.requote_interval_ms = config.market_maker.requote_interval_ms;
-    strategy_config.depth_size_jitter = config.market_maker.depth_size_jitter;
-    strategy_config.depth_refresh_ms = config.market_maker.depth_refresh_ms;
-    strategy_config.batch_placements = true;
-    strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
-    strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
-    strategy_config.order_rotate_events = config.market_maker.order_rotate_events;
-    if market_session.market_hours.is_some() {
-        strategy_config.market_open = Some(Arc::clone(&market_open));
-    }
-    // Mark-enabled markets (perps and external-reference spot symbols such
-    // as SPYI/USD) follow the venue mark stream; silent streams leave the
-    // reference empty so spot makers keep using their local/book fallback.
-    strategy_config.reference_price = Some(reference_price.clone());
-    if perpetual {
-        strategy_config.base.strategy_id = Some(StrategyId::from("PERP_MM-001"));
-        let venue_position = Arc::new(Mutex::new(
-            state
-                .perp
-                .as_ref()
-                .and_then(|perp| perp.net_position(config.venue.user_id)),
-        ));
-        strategy_config.venue_position = Some(Arc::clone(&venue_position));
-        let position_http = bootstrap.clone();
-        let user_id = config.venue.user_id;
-        let position_state = venue_position;
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                match position_http.state(20).await {
-                    Ok(venue) => {
-                        let position = venue
-                            .perp
-                            .as_ref()
-                            .and_then(|perp| perp.net_position(user_id));
-                        if let Some(position) = position {
-                            let mut guard =
-                                position_state.lock().expect("venue position sync poisoned");
-                            if *guard != Some(position) {
-                                let previous = *guard;
-                                *guard = Some(position);
-                                log::info!(
-                                    "venue perp position sync: {} -> {position}",
-                                    previous.map_or_else(
-                                        || "unknown".to_string(),
-                                        |value| value.to_string()
-                                    )
-                                );
+    let initial_position = state
+        .perp
+        .as_ref()
+        .and_then(|perp| perp.net_position(config.venue.user_id));
+    let maker_strategy = (config.strategy == StrategyMode::Maker).then(|| {
+        let mut strategy_config =
+            SpotMarketMakerConfig::new(instrument_id, quote, config.market_maker.trading_enabled);
+        strategy_config.requote_interval_ms = config.market_maker.requote_interval_ms;
+        strategy_config.depth_size_jitter = config.market_maker.depth_size_jitter;
+        strategy_config.depth_refresh_ms = config.market_maker.depth_refresh_ms;
+        strategy_config.batch_placements = true;
+        strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
+        strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
+        strategy_config.order_rotate_events = config.market_maker.order_rotate_events;
+        if market_session.market_hours.is_some() {
+            strategy_config.market_open = Some(Arc::clone(&market_open));
+        }
+        // Mark-enabled markets (perps and external-reference spot symbols such
+        // as SPYI/USD) follow the venue mark stream; silent streams leave the
+        // reference empty so spot makers keep using their local/book fallback.
+        strategy_config.reference_price = Some(reference_price.clone());
+        if perpetual {
+            strategy_config.base.strategy_id = Some(StrategyId::from("PERP_MM-001"));
+            let venue_position = Arc::new(Mutex::new(initial_position));
+            strategy_config.venue_position = Some(Arc::clone(&venue_position));
+            let position_http = bootstrap.clone();
+            let user_id = config.venue.user_id;
+            let position_state = venue_position;
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(2));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    match position_http.state(20).await {
+                        Ok(venue) => {
+                            let position = venue
+                                .perp
+                                .as_ref()
+                                .and_then(|perp| perp.net_position(user_id));
+                            if let Some(position) = position {
+                                let mut guard =
+                                    position_state.lock().expect("venue position sync poisoned");
+                                if *guard != Some(position) {
+                                    let previous = *guard;
+                                    *guard = Some(position);
+                                    log::info!(
+                                        "venue perp position sync: {} -> {position}",
+                                        previous.map_or_else(
+                                            || "unknown".to_string(),
+                                            |value| value.to_string()
+                                        )
+                                    );
+                                }
                             }
                         }
+                        Err(error) => log::debug!("venue perp position sync failed: {error}"),
                     }
-                    Err(error) => log::debug!("venue perp position sync failed: {error}"),
                 }
-            }
-        });
-    }
+            });
+        }
+        strategy_config
+    });
+    let scalp_strategy = (config.strategy == StrategyMode::Scalp).then(|| {
+        let mut strategy_config = ScalpStrategyConfig::new(
+            instrument_id,
+            quote_tick,
+            quote_lot,
+            fallback_fair_price,
+            config.scalp.clone(),
+            config.market_maker.trading_enabled,
+        );
+        strategy_config.reference_price = Some(reference_price.clone());
+        strategy_config.initial_position = initial_position;
+        strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
+        strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
+        strategy_config
+    });
 
     let mut client_config = DemoClientConfig::new(
         config.venue.clone(),
         config.market_maker.trading_enabled,
         perpetual,
     );
+    client_config.leverage =
+        (config.strategy == StrategyMode::Scalp).then_some(config.scalp.leverage);
     client_config.reference_price = reference_price;
     let stdout_level = std::env::var("LIQUIDITY_LOG_LEVEL")
         .ok()
@@ -267,17 +296,31 @@ async fn main() -> Result<()> {
         .with_delay_post_stop_secs(2)
         .build()?;
 
+    let (order_size, max_position, mode) = match config.strategy {
+        StrategyMode::Maker => (
+            config.market_maker.order_size,
+            config.market_maker.max_position,
+            "maker",
+        ),
+        StrategyMode::Scalp => (config.scalp.order_size, config.scalp.max_position, "scalp"),
+    };
     log::info!(
-        "starting {} on {} ({}): order_size={} max_position={} fallback={} trading_enabled={}",
+        "starting {} on {} ({}): mode={} order_size={} max_position={} fallback={} trading_enabled={}",
         instrument_id,
         config.venue.target,
         state.product,
-        config.market_maker.order_size,
-        config.market_maker.max_position,
+        mode,
+        order_size,
+        max_position,
         fallback_fair_price,
         config.market_maker.trading_enabled
     );
-    node.add_strategy(SpotMarketMaker::new(strategy_config))?;
+    if let Some(strategy) = maker_strategy {
+        node.add_strategy(SpotMarketMaker::new(strategy))?;
+    }
+    if let Some(strategy) = scalp_strategy {
+        node.add_strategy(PerpScalper::new(strategy))?;
+    }
     node.run().await?;
     Ok(())
 }

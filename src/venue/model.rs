@@ -280,10 +280,18 @@ pub struct NewLimitOrder {
     pub tif: String,
     #[serde(default)]
     pub post_only: bool,
+    #[serde(default)]
+    pub reduce_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leverage: Option<u32>,
     #[serde(default = "default_fee_rate")]
     pub maker_fee_rate: String,
     #[serde(default = "default_fee_rate")]
     pub taker_fee_rate: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_tif() -> String {
@@ -306,6 +314,10 @@ pub struct PlaceOrderRequest {
     pub volume: String,
     pub volume_unit: String,
     pub post_only: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub reduce_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leverage: Option<u32>,
     pub maker_fee_rate: String,
     pub taker_fee_rate: String,
     pub client_order_id: String,
@@ -323,6 +335,8 @@ impl PlaceOrderRequest {
             volume: order.volume,
             volume_unit: "base".to_string(),
             post_only: order.post_only,
+            reduce_only: order.reduce_only,
+            leverage: order.leverage,
             maker_fee_rate: order.maker_fee_rate,
             taker_fee_rate: order.taker_fee_rate,
             client_order_id: order.client_order_id,
@@ -721,6 +735,50 @@ mod tests {
         let view: PerpView = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(view.net_position(1), Some(dec!(0)));
     }
+    #[test]
+    fn place_order_request_omits_false_reduce_only_and_none_leverage() {
+        let spot = PlaceOrderRequest::new(
+            "gbpusd".into(),
+            9001,
+            NewLimitOrder {
+                side: "Buy".into(),
+                price: "1.3".into(),
+                volume: "1".into(),
+                client_order_id: "spot-1".into(),
+                tif: "GTC".into(),
+                post_only: true,
+                reduce_only: false,
+                leverage: None,
+                maker_fee_rate: "0".into(),
+                taker_fee_rate: "0".into(),
+            },
+        );
+        let spot_json = serde_json::to_value(&spot).unwrap();
+        assert!(spot_json.get("reduce_only").is_none());
+        assert!(spot_json.get("leverage").is_none());
+
+        let perp = PlaceOrderRequest::new(
+            "btcusdt-perp".into(),
+            1000,
+            NewLimitOrder {
+                side: "Sell".into(),
+                price: "48500".into(),
+                volume: "0.001".into(),
+                client_order_id: "perp-1".into(),
+                tif: "IOC".into(),
+                post_only: false,
+                reduce_only: true,
+                leverage: Some(5),
+                maker_fee_rate: "0".into(),
+                taker_fee_rate: "0".into(),
+            },
+        );
+        let perp_json = serde_json::to_value(&perp).unwrap();
+        assert_eq!(perp_json["reduce_only"], true);
+        assert_eq!(perp_json["leverage"], 5);
+        assert_eq!(perp_json["tif"], "IOC");
+    }
+
     #[test]
     fn open_order_rows_expose_status_and_scope_helpers() {
         let terminal: OpenOrderRow = serde_json::from_value(serde_json::json!({

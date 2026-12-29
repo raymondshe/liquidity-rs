@@ -581,6 +581,8 @@ mod tests {
             client_order_id: id.to_string(),
             tif: "GTC".to_string(),
             post_only: true,
+            reduce_only: false,
+            leverage: None,
             maker_fee_rate: "0".to_string(),
             taker_fee_rate: "0".to_string(),
         };

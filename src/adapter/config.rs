@@ -11,6 +11,9 @@ pub struct DemoClientConfig {
     pub account_id: AccountId,
     pub trading_enabled: bool,
     pub perpetual: bool,
+    /// Optional leverage forwarded with perpetual placements (None keeps the
+    /// venue default). Spot orders never send leverage.
+    pub leverage: Option<u32>,
     pub reference_price: ReferencePrice,
 }
 
@@ -21,6 +24,7 @@ impl DemoClientConfig {
             account_id: AccountId::from("MATCHENGINE-001"),
             trading_enabled,
             perpetual,
+            leverage: None,
             reference_price: ReferencePrice::new(std::time::Duration::from_secs(15)),
         }
     }

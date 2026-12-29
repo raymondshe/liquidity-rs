@@ -40,6 +40,7 @@ Only change the code of this project. If other project got problem, just write a
 - `src/venue/`: exact-decimal DTOs, REST/WS protocols, local depth synchronization.
 - `src/quoting.rs`: pure ladder construction, position/balance caps, and unit tests.
 - `src/strategy.rs`: multi-level post-only depth ladder, amend-in-place, inventory skew, bounded random walk over depth sizes/gaps, cancel-on-stop.
+- `src/scalper.rs`: perpetual scalping mode (`MM_STRATEGY=scalp`) with tight mark-anchored post-only entries and reduce-only take-profit/stop-loss/timeout exits.
 - `src/reference.rs`: shared mark price for perpetual fair value, with a 15s staleness bound.
 - `src/options/`: standalone QQQ options market maker (automatic expiry discovery and rotation, mark-driven quoting, margin budget, native options order API).
 - `src/bin/options_mm.rs`: options engine entry point.

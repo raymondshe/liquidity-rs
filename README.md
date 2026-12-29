@@ -3,7 +3,7 @@
 Rust-native liquidity provider for the local `matchengine-raft` exchange. It runs four market-making products:
 
 - **GBP/USD and SPYI/USD spot** — NautilusTrader 0.69.0 `LiveNode`
-- **BTC/USDT perpetual** — NautilusTrader 0.69.0 `LiveNode`, mark-price driven
+- **BTC/USDT perpetual** — NautilusTrader 0.69.0 `LiveNode`, mark-price driven maker or permanent scalper (`MM_STRATEGY=scalp`)
 - **QQQ options** — standalone Tokio engine over the native options API
 - **BTC/ETH delivery futures** — standalone Tokio engine quoting inverse coin-margined quarterly contracts
 
@@ -22,6 +22,7 @@ Spot and perpetual market makers share the NautilusTrader LiveNode runtime, whil
 | `liquidity-rs` | GBP/USD spot | Nautilus adapter, ledger intent polling, event feed |
 | `liquidity-rs` | SPYI/USD spot | Same spot stack on target `spyiusd`, user `1000` |
 | `liquidity-rs` | BTC/USDT perpetual | Nautilus adapter, mark-price reference, margin account |
+| `liquidity-rs` | BTC/USDT perpetual scalper | Same perp adapter with `MM_STRATEGY=scalp`; tight passive entries and reduce-only exits |
 | `options_mm` | QQQ options | Native `/options/v1` chain and order APIs |
 | `delivery_mm` | BTC/ETH delivery futures | Shared `/api/v1` order APIs over the delivery ledger |
 
@@ -36,6 +37,7 @@ All four can run at the same time; they use separate logs and processes.
 - Private WebSocket order/fill/asset updates for spot/perp and delivery, options `SNAPSHOT`/`OVERVIEW_PATCH` account+position+order updates, delivery public mark/book streams, automatic reconnect with cursor/sequence replay and exponential backoff, and REST fallback/reconciliation whenever a stream degrades.
 - Perpetual fair value follows the venue mark (15-second staleness bound); both sides are margined from quote collateral, so asks do not require base inventory.
 - Spot and perpetual multi-level post-only ladder (5 levels per side by default), with size growth, uneven level spacing, and a bounded random walk over sizes and gaps.
+- Perpetual scalping mode (`MM_STRATEGY=scalp`): post one tight post-only bid/ask around the venue mark, then manage the filled position with a reduce-only take-profit quote, reduce-only IOC stop-loss, or IOC timeout close. Only one position cycle runs at a time, with a cooldown between round trips.
 - Options engine discovers every active QQQ chain from `/eapi/v1/exchangeInfo`, rotates automatically when an expiry settles, quotes one post-only bid/ask per trading contract while the global stress-margin/premium budget allows, and prioritises near-the-money strikes.
 - Delivery engine discovers inverse BTC/ETH quarterly contracts from `/api/v1/backends`, quotes one post-only bid/ask per target around the venue mark with inventory skew, and retires targets inside the pre-expiry cutoff.
 - Amend-in-place requoting, cancel-on-stop, and no automatic inventory flattening.
@@ -139,6 +141,17 @@ cargo run --bin liquidity-rs
 - Keep `MM_ORDER_SIZE` and `MM_MAX_POSITION` in BTC. The example ladder totals roughly `0.005 BTC` per side.
 - This bot uses reserved account `9001`; the venue's `perp-sim.py` bare-metal demo defaults to users 1/2, so they do not share a book owner.
 - Funding is charged by the venue but is not modelled in local PnL.
+
+### Perpetual scalping mode
+
+Set `MM_STRATEGY=scalp` on a perpetual target to replace the multi-level maker with the scalper. The strategy starts by adopting any existing venue position, then alternates:
+- flat: one post-only bid and ask `SCALP_HALF_SPREAD_BPS` around the mark;
+- filled: cancel the remaining entry, place a reduce-only post-only take-profit at `SCALP_TAKE_PROFIT_BPS` from the fill price, and close with a reduce-only IOC if the adverse move reaches `SCALP_STOP_LOSS_BPS` or the position exceeds `SCALP_MAX_HOLD_MS`.
+- After a round trip it waits `SCALP_COOLDOWN_MS` before quoting entries again. `MM_TRADING_ENABLED=false` dry-runs the entry decision without submitting orders; stop cancels orders and never flattens automatically.
+
+```shell
+DEMO_TARGET=btcusdt-perp DEMO_USER_ID=1000 MM_STRATEGY=scalp MM_TRADING_ENABLED=true SCALP_ORDER_SIZE=0.001 SCALP_MAX_POSITION=0.02 SCALP_HALF_SPREAD_BPS=0.5 SCALP_TAKE_PROFIT_BPS=1.5 SCALP_STOP_LOSS_BPS=3.0 SCALP_MAX_HOLD_MS=5000 SCALP_REFRESH_MS=200 SCALP_COOLDOWN_MS=500 SCALP_LEVERAGE=5 LIQUIDITY_LOG_LEVEL=info ./target/debug/liquidity-rs
+```
 
 ## QQQ options market maker
 
@@ -260,6 +273,7 @@ set +a
 | `DEMO_TARGET` | `gbpusd` | Spot/perp venue target |
 | `DEMO_USER_ID` | `9001` | Dedicated bot ledger user (manual traders use reserved IDs 1–4) |
 | `MM_TRADING_ENABLED` | `false` | Spot/perp order submission |
+| `MM_STRATEGY` | `maker` | `maker` (spot/perp ladder) or `scalp` (perpetual scalper) |
 | `LIQUIDITY_LOG_LEVEL` | `info` | Nautilus logger level (`NAUTILUS_LOG` overrides the full logger spec; by default the benign `nautilus_model::types::quantity` warnings and per-event INFO logs from `nautilus_trading::strategy`, `nautilus_execution::engine` and `nautilus_portfolio::portfolio` are suppressed) |
 
 ### Spot and perpetual
@@ -281,6 +295,15 @@ set +a
 | `MM_RECOVERY_INITIAL_MS` | `1000` | Initial venue recovery backoff |
 | `MM_RECOVERY_MAX_MS` | `30000` | Maximum venue recovery backoff |
 | `MM_ORDER_ROTATE_EVENTS` | `4096` | Cancel and replace a resting order once its cached Nautilus event history reaches this size (`0` disables) |
+| `SCALP_ORDER_SIZE` | `0.001` | Base quantity per scalper entry order |
+| `SCALP_MAX_POSITION` | `0.01` | Maximum absolute base position for the scalper |
+| `SCALP_HALF_SPREAD_BPS` | `0.5` | Half-spread from mark for passive entry quotes |
+| `SCALP_TAKE_PROFIT_BPS` | `1.5` | Take-profit distance from fill price |
+| `SCALP_STOP_LOSS_BPS` | `3.0` | Stop-loss distance from fill price; triggers reduce-only IOC close |
+| `SCALP_MAX_HOLD_MS` | `5000` | Maximum hold time before reduce-only IOC timeout close |
+| `SCALP_REFRESH_MS` | `200` | Scalper review/requote cadence |
+| `SCALP_COOLDOWN_MS` | `500` | Pause between completed round trips |
+| `SCALP_LEVERAGE` | `5` | Leverage sent with scalper perpetual orders |
 
 ### Options
 
@@ -387,6 +410,7 @@ set +a
 - **Options crossing protection** — live-book crossing buffer (3 ticks default) plus cancel/replace on `amend_would_cross`; place prices are clamped with the same live book.
 - **Venue ledger resets** — `no ledger intent for engine sequence …` and `no perp order for sequence …` mean the venue forgot the order. The adapter closes it locally and the strategy re-submits; a stale venue order is cleaned by the orphan sweep.
 - **Mark-risk halts** — a 503 such as `perp mark is older than 5000 ms` or `no fresh index sources` means the venue did not create the order. The adapter treats it as a retryable rejection, clears the slot, and re-submits when the mark is healthy instead of leaving the strategy stuck.
+- **Immediate IOC fills** — the private event stream can publish a fill before the submit intent response maps the engine sequence to a client order id. Unknown-sequence events are buffered briefly and replayed when `accept_order` binds the sequence, so IOC scalper fills are not lost.
 
 ## Operations
 
@@ -396,7 +420,8 @@ Logs default to suppressing the high-volume per-event INFO streams from Nautilus
 |---|---|
 | Spot | `liquidity-rs.log` |
 | SPYI/USD spot | `liquidity-rs-spyi.log` |
-| Perpetual | `liquidity-rs-perp.log` |
+| Perpetual maker | `liquidity-rs-perp.log` |
+| Perpetual scalper | `liquidity-rs-perp-scalp.log` |
 | Options | `options-mm.log` |
 | Delivery | `delivery-mm.log` |
 | Trade simulator | `trade-sim.log` |
@@ -421,13 +446,20 @@ Restart examples:
 nohup env MM_TRADING_ENABLED=true LIQUIDITY_LOG_LEVEL=info \
   ./target/debug/liquidity-rs > liquidity-rs.log 2>&1 &
 
-# perpetual
+# perpetual maker
 nohup env DEMO_TARGET=btcusdt-perp MM_TRADING_ENABLED=true \
   MM_ORDER_SIZE=0.001 MM_MAX_POSITION=0.05 \
   MM_HALF_SPREAD=10 MM_INVENTORY_SKEW=200 \
   MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=2 \
   LIQUIDITY_LOG_LEVEL=info \
   ./target/debug/liquidity-rs > liquidity-rs-perp.log 2>&1 &
+
+# perpetual scalper
+nohup env DEMO_TARGET=btcusdt-perp DEMO_USER_ID=1000 MM_STRATEGY=scalp \
+  MM_TRADING_ENABLED=true SCALP_ORDER_SIZE=0.001 SCALP_MAX_POSITION=0.02 \
+  SCALP_HALF_SPREAD_BPS=0.5 SCALP_TAKE_PROFIT_BPS=1.5 SCALP_STOP_LOSS_BPS=3.0 \
+  LIQUIDITY_LOG_LEVEL=info \
+  ./target/debug/liquidity-rs > liquidity-rs-perp-scalp.log 2>&1 &
 
 # options
 nohup env OPTIONS_TRADING_ENABLED=true OPTIONS_EDGE_BPS=30 \
@@ -457,7 +489,8 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 - `src/venue/` — exact-decimal demo DTOs, REST client, public/private WebSocket clients, local book synchronization.
 - `src/quoting.rs` — deterministic spot/perp ladder construction, caps, and unit tests.
 - `src/reference.rs` — shared mark price for mark-enabled markets (perpetuals and SPYI/USD spot), with a 15s staleness bound.
-- `src/strategy.rs` — Nautilus spot/perp strategy and order-lifecycle handling.
+- `src/strategy.rs` — Nautilus spot/perp market-maker strategy and order-lifecycle handling.
+- `src/scalper.rs` — Nautilus perpetual scalping strategy and reduce-only position exits.
 - `src/options/` — QQQ options chain discovery, mark-driven quoting, margin budget, native options order API.
 - `src/bin/options_mm.rs` — options engine entry point.
 - `src/delivery/` — delivery BFF client, state/order models and mark-driven inverse-futures quoting engine.

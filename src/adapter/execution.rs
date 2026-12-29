@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -99,6 +99,11 @@ struct ExecutionState {
     state_cache: Option<(Instant, StateResponse)>,
     query_order_failures: u32,
     query_order_backoff_until: Option<Instant>,
+    /// Events observed for an engine sequence before the submit intent bound
+    /// that sequence to a client order id. Immediate IOC fills can race ahead
+    /// of the intent response, so they are replayed on `accept_order` instead
+    /// of being lost with the cursor advance.
+    pending_events: VecDeque<(u64, Instant, EventId, MatchEvent)>,
 }
 
 fn clear_pending_amend(state: &SharedState, client_order_id: &ClientOrderId, token: u64) {
@@ -298,14 +303,17 @@ impl DemoExecutionClient {
             VenueOrderId::from(sequence.to_string()),
             get_atomic_clock_realtime().get_time_ns(),
         );
+        flush_pending_events(emitter, state, sequence);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit_order_task(
         http: DemoHttpClient,
         emitter: ExecutionEventEmitter,
         state: SharedState,
         context: OrderContext,
         derivative: bool,
+        leverage: Option<u32>,
         write_lock: Option<PathBuf>,
         write_queue: Arc<AsyncMutex<()>>,
     ) -> Result<()> {
@@ -330,6 +338,8 @@ impl DemoExecutionClient {
             client_order_id: client_order_id.to_string(),
             tif: time_in_force_name(context.order.time_in_force())?.to_string(),
             post_only: context.order.is_post_only(),
+            reduce_only: context.order.is_reduce_only(),
+            leverage: derivative.then_some(leverage).flatten(),
             maker_fee_rate: "0".to_string(),
             taker_fee_rate: "0".to_string(),
         };
@@ -346,12 +356,14 @@ impl DemoExecutionClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit_order_list_task(
         http: DemoHttpClient,
         emitter: ExecutionEventEmitter,
         state: SharedState,
         contexts: Vec<OrderContext>,
         derivative: bool,
+        leverage: Option<u32>,
         write_lock: Option<PathBuf>,
         write_queue: Arc<AsyncMutex<()>>,
     ) -> Result<()> {
@@ -391,6 +403,8 @@ impl DemoExecutionClient {
                 client_order_id: context.client_order_id.to_string(),
                 tif: tif.to_string(),
                 post_only: context.order.is_post_only(),
+                reduce_only: context.order.is_reduce_only(),
+                leverage: derivative.then_some(leverage).flatten(),
                 maker_fee_rate: "0".to_string(),
                 taker_fee_rate: "0".to_string(),
             });
@@ -757,6 +771,7 @@ impl ExecutionClient for DemoExecutionClient {
         state.state_cache = None;
         state.query_order_failures = 0;
         state.query_order_backoff_until = None;
+        state.pending_events.clear();
         Ok(())
     }
 
@@ -885,6 +900,7 @@ impl ExecutionClient for DemoExecutionClient {
                 Arc::clone(&self.state),
                 context,
                 self.config.perpetual,
+                self.config.leverage,
                 write_lock,
                 write_queue,
             ),
@@ -958,6 +974,7 @@ impl ExecutionClient for DemoExecutionClient {
                 Arc::clone(&self.state),
                 contexts,
                 self.config.perpetual,
+                self.config.leverage,
                 write_lock,
                 write_queue,
             ),
@@ -2726,10 +2743,78 @@ fn quantity_from_decimal(value: Decimal) -> Quantity {
         .unwrap_or_else(|_| Quantity::from(value.normalize().to_string().as_str()))
 }
 
+const PENDING_EVENT_TTL: Duration = Duration::from_secs(10);
+const MAX_PENDING_EVENTS: usize = 512;
+
+fn buffer_if_sequence_unknown(state: &SharedState, event_id: EventId, event: &MatchEvent) {
+    let mut state = state.lock().expect("execution state poisoned");
+    let now = Instant::now();
+    while state
+        .pending_events
+        .front()
+        .is_some_and(|(_, at, _, _)| now.duration_since(*at) > PENDING_EVENT_TTL)
+    {
+        state.pending_events.pop_front();
+    }
+    let mut unknown = Vec::new();
+    if event.kind == "fill" {
+        for sequence in [event.order_sequence, event.counterparty_sequence]
+            .into_iter()
+            .flatten()
+        {
+            if !state.sequences.contains_key(&sequence) && !unknown.contains(&sequence) {
+                unknown.push(sequence);
+            }
+        }
+    } else if let Some(sequence) = event.order_sequence {
+        let handled_by_previous = event.kind == "amended"
+            && !state.sequences.contains_key(&sequence)
+            && event
+                .previous_sequence
+                .is_some_and(|previous| state.sequences.contains_key(&previous));
+        if !state.sequences.contains_key(&sequence) && !handled_by_previous {
+            unknown.push(sequence);
+        }
+    }
+    for sequence in unknown {
+        state
+            .pending_events
+            .push_back((sequence, now, event_id, event.clone()));
+    }
+    while state.pending_events.len() > MAX_PENDING_EVENTS {
+        state.pending_events.pop_front();
+    }
+}
+
+fn flush_pending_events(emitter: &ExecutionEventEmitter, state: &SharedState, sequence: u64) {
+    let pending = {
+        let mut guard = state.lock().expect("execution state poisoned");
+        let now = Instant::now();
+        let mut keep = VecDeque::new();
+        let mut matched = Vec::new();
+        while let Some((mapped_sequence, at, event_id, event)) = guard.pending_events.pop_front() {
+            if now.duration_since(at) > PENDING_EVENT_TTL {
+                continue;
+            }
+            if mapped_sequence == sequence {
+                matched.push(event);
+            } else {
+                keep.push_back((mapped_sequence, at, event_id, event));
+            }
+        }
+        guard.pending_events = keep;
+        matched
+    };
+    for event in pending {
+        process_match_event(emitter, state, event);
+    }
+}
+
 fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, event: MatchEvent) {
     let Some(event_id) = event.event_id else {
         return;
     };
+    buffer_if_sequence_unknown(state, event_id, &event);
     log::debug!(
         "match event {}: kind={} order={:?} counterparty={:?}",
         event_id.log_index,
@@ -3415,6 +3500,68 @@ mod tests {
         assert_eq!(state.sequences.get(&42), Some(&client_order_id));
     }
 
+    #[test]
+    fn fill_arriving_before_accept_is_replayed_and_closes_the_order() {
+        let client_order_id = ClientOrderId::from("O-TEST-IOC-RACE");
+        let order = test_order(client_order_id);
+        let state = Arc::new(Mutex::new(ExecutionState {
+            base_currency: Some(Currency::from("BTC")),
+            quote_currency: Some(Currency::from("USDT")),
+            ..Default::default()
+        }));
+        state.lock().unwrap().orders.insert(
+            client_order_id,
+            OrderContext {
+                order,
+                client_order_id,
+                venue_order_id: None,
+                intent_id: None,
+                amend_intent_id: None,
+                current_price: dec!(100),
+                current_quantity: dec!(0.0100),
+                filled_quantity: Decimal::ZERO,
+                accepted: false,
+                pending_amend: false,
+                amend_token: 0,
+                amend_base_sequence: None,
+                last_event_id: None,
+                updated_at: Instant::now(),
+            },
+        );
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            nautilus_model::identifiers::TraderId::from("TESTER-001"),
+            AccountId::from("MATCHENGINE-001"),
+            AccountType::Margin,
+            None,
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        let fill: MatchEvent = serde_json::from_value(serde_json::json!({
+            "event_id": {"log_index": 50, "ordinal": 0},
+            "kind": "fill",
+            "order_sequence": 42,
+            "side": "Buy",
+            "price": "100.00",
+            "volume": "0.0100",
+            "taker_fee": "0",
+            "maker_fee": "0",
+            "taker_fee_asset": "quote",
+            "maker_fee_asset": "quote"
+        }))
+        .unwrap();
+        process_match_event(&emitter, &state, fill);
+        assert!(state.lock().unwrap().orders.contains_key(&client_order_id));
+        assert!(!state.lock().unwrap().sequences.contains_key(&42));
+
+        DemoExecutionClient::accept_order(&state, &emitter, client_order_id, 42);
+
+        let state = state.lock().unwrap();
+        assert!(!state.orders.contains_key(&client_order_id));
+        assert!(!state.sequences.contains_key(&42));
+        assert!(state.pending_events.is_empty());
+    }
+
     fn test_order(client_order_id: ClientOrderId) -> OrderAny {
         nautilus_model::orders::OrderTestBuilder::new(OrderType::Limit)
             .client_order_id(client_order_id)
@@ -3850,6 +3997,8 @@ mod tests {
             client_order_id: "O-TEST-RECONCILE".into(),
             tif: "GTC".into(),
             post_only: true,
+            reduce_only: false,
+            leverage: None,
             maker_fee_rate: "0".into(),
             taker_fee_rate: "0".into(),
         };

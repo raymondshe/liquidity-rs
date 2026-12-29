@@ -105,7 +105,7 @@ fn normalized_reason(reason: &str) -> String {
     reason.trim().to_ascii_lowercase()
 }
 
-fn is_target_closed_reason(reason: &str) -> bool {
+pub(crate) fn is_target_closed_reason(reason: &str) -> bool {
     let reason = normalized_reason(reason);
     reason.contains("target_closed")
         || reason.contains("target closed")
@@ -113,7 +113,7 @@ fn is_target_closed_reason(reason: &str) -> bool {
         || reason.contains("close_only")
 }
 
-fn is_retryable_venue_halt_reason(reason: &str) -> bool {
+pub(crate) fn is_retryable_venue_halt_reason(reason: &str) -> bool {
     let reason = normalized_reason(reason);
     is_target_closed_reason(&reason)
         || reason.contains("new risk is halted")
@@ -129,7 +129,7 @@ fn is_retryable_venue_halt_reason(reason: &str) -> bool {
         || reason.contains("error sending request")
 }
 
-fn is_vanished_order_reason(reason: &str) -> bool {
+pub(crate) fn is_vanished_order_reason(reason: &str) -> bool {
     let reason = normalized_reason(reason);
     reason.contains("already terminal")
         || reason.contains("order_terminal")
@@ -268,7 +268,7 @@ struct AmendCooldown {
     until: Instant,
 }
 
-fn is_pending_amend_reason(reason: &str) -> bool {
+pub(crate) fn is_pending_amend_reason(reason: &str) -> bool {
     let reason = normalized_reason(reason);
     reason.contains("pending cancel or amend")
         || reason.contains("amend_pending")
@@ -276,11 +276,11 @@ fn is_pending_amend_reason(reason: &str) -> bool {
         || reason.contains("amend already in flight")
 }
 
-fn is_inflight_timeout_reason(reason: &str) -> bool {
+pub(crate) fn is_inflight_timeout_reason(reason: &str) -> bool {
     normalized_reason(reason).contains("inflight_timeout")
 }
 
-fn amend_cooldown_delay(attempts: u32, initial: Duration, max: Duration) -> Duration {
+pub(crate) fn amend_cooldown_delay(attempts: u32, initial: Duration, max: Duration) -> Duration {
     let shift = attempts.saturating_sub(1).min(3);
     initial.saturating_mul(1u32 << shift).min(max)
 }
@@ -900,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn amend_cooldown_delay_doubles_to_the_cap() {
+    pub(crate) fn amend_cooldown_delay_doubles_to_the_cap() {
         let initial = Duration::from_secs(1);
         let max = Duration::from_secs(5);
         assert_eq!(
