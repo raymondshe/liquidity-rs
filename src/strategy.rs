@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     fmt::Debug,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -64,6 +67,9 @@ pub struct SpotMarketMakerConfig {
     /// Rotate a resting order once its cached event history reaches this many
     /// events (0 disables rotation).
     pub order_rotate_events: usize,
+    /// Shared live market-open flag for symbols with an exchange calendar.
+    /// When false the strategy cancels its quotes and waits for reopening.
+    pub market_open: Option<Arc<AtomicBool>>,
 }
 
 impl SpotMarketMakerConfig {
@@ -86,8 +92,13 @@ impl SpotMarketMakerConfig {
             recovery_initial_ms: 1_000,
             recovery_max_ms: 30_000,
             order_rotate_events: 4_096,
+            market_open: None,
         }
     }
+}
+
+fn market_session_open(flag: Option<&Arc<AtomicBool>>) -> bool {
+    flag.is_none_or(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn normalized_reason(reason: &str) -> String {
@@ -248,6 +259,7 @@ pub struct SpotMarketMaker {
     ask_orders: Vec<Option<ActiveOrder>>,
     depth: DepthMotion,
     amend_cooldowns: HashMap<ClientOrderId, AmendCooldown>,
+    market_closed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,6 +304,7 @@ impl SpotMarketMaker {
             ask_orders: vec![None; levels],
             depth,
             amend_cooldowns: HashMap::new(),
+            market_closed: false,
         }
     }
 
@@ -352,6 +365,33 @@ impl SpotMarketMaker {
     }
 
     fn requote(&mut self, mid: Option<Decimal>) -> anyhow::Result<()> {
+        let instrument = self
+            .instrument
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("instrument is not resolved"))?;
+        if !market_session_open(self.config.market_open.as_ref()) {
+            if !self.market_closed {
+                self.market_closed = true;
+                log::info!(
+                    "market session closed for {}; cancelling resting quotes and pausing",
+                    self.config.instrument_id
+                );
+            }
+            // Keep cancelling any still-active slots until their canceled
+            // events arrive. Cancels remain allowed outside the session.
+            let mut pending = Vec::new();
+            self.reconcile_side(OrderSide::Buy, &[], &instrument, &mut pending)?;
+            self.reconcile_side(OrderSide::Sell, &[], &instrument, &mut pending)?;
+            return Ok(());
+        }
+        if self.market_closed {
+            self.market_closed = false;
+            self.recovery.record_success();
+            log::info!(
+                "market session open for {}; resuming quotes",
+                self.config.instrument_id
+            );
+        }
         match self.recovery.poll(Instant::now()) {
             RecoveryGate::Ready { retried } => {
                 if retried {
@@ -372,10 +412,6 @@ impl SpotMarketMaker {
         if let Some(mid) = mid {
             self.last_mid = Some(mid);
         }
-        let instrument = self
-            .instrument
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("instrument is not resolved"))?;
         let account = self.account_snapshot(&instrument)?;
 
         let levels = self.levels();
@@ -779,6 +815,7 @@ impl DataActor for SpotMarketMaker {
         self.instrument = None;
         self.last_mid = None;
         self.last_decision = None;
+        self.market_closed = false;
         self.recovery = RecoveryBackoff::new(
             Duration::from_millis(self.config.recovery_initial_ms),
             Duration::from_millis(self.config.recovery_max_ms),
@@ -886,6 +923,17 @@ mod tests {
             amend_cooldown_delay(9, initial, max),
             Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn market_session_gate_defaults_open_and_follows_shared_flag() {
+        assert!(market_session_open(None));
+        let flag = Arc::new(AtomicBool::new(true));
+        assert!(market_session_open(Some(&flag)));
+        flag.store(false, Ordering::Relaxed);
+        assert!(!market_session_open(Some(&flag)));
+        flag.store(true, Ordering::Relaxed);
+        assert!(market_session_open(Some(&flag)));
     }
 
     #[test]

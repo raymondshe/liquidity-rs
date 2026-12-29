@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -52,6 +55,31 @@ async fn main() -> Result<()> {
         }
     };
     let perpetual = is_perpetual(&state.product);
+    let market_session = state.market_session.clone();
+    let market_open = Arc::new(AtomicBool::new(market_session.open));
+    if market_session.market_hours.is_some() {
+        log::info!("market hours session: {}", market_session.describe());
+        let flag = Arc::clone(&market_open);
+        let client = bootstrap.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last = flag.load(Ordering::Relaxed);
+            loop {
+                interval.tick().await;
+                match client.market_session().await {
+                    Ok(session) => {
+                        if session.open != last {
+                            log::info!("market session changed -> {}", session.describe());
+                            last = session.open;
+                        }
+                        flag.store(session.open, Ordering::Relaxed);
+                    }
+                    Err(error) => log::debug!("market session poll failed: {error}"),
+                }
+            }
+        });
+    }
     let reference_price = ReferencePrice::new(Duration::from_secs(15));
     let ts_init = get_atomic_clock_realtime().get_time_ns();
     let instrument = instrument_from_config(
@@ -131,6 +159,9 @@ async fn main() -> Result<()> {
     strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
     strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
     strategy_config.order_rotate_events = config.market_maker.order_rotate_events;
+    if market_session.market_hours.is_some() {
+        strategy_config.market_open = Some(Arc::clone(&market_open));
+    }
     // Mark-enabled markets (perps and external-reference spot symbols such
     // as SPYI/USD) follow the venue mark stream; silent streams leave the
     // reference empty so spot makers keep using their local/book fallback.

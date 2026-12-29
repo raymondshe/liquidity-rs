@@ -24,7 +24,7 @@ use tokio::time::MissedTickBehavior;
 use crate::{
     options::model::{ExchangeInfo, OptionSymbol},
     recovery::{RecoveryBackoff, RecoveryGate},
-    venue::model::OpenOrderRow,
+    venue::model::{MarketHours, OpenOrderRow},
     venue_write_lock::{VenueWriteLock, default_venue_lock_path},
 };
 
@@ -302,13 +302,20 @@ struct BackendSnap {
     delivery_expiry_ts: Option<u64>,
     #[serde(default, alias = "delivery_contract")]
     delivery_contract: Option<u32>,
+    #[serde(default)]
+    market_hours: Option<MarketHours>,
 }
 
 impl BackendSnap {
     fn is_trading(&self) -> bool {
         let phase = self.phase.trim().to_ascii_lowercase();
         let status = self.trading_status.trim().to_ascii_uppercase();
-        (phase.is_empty() || phase == "trading") && (status.is_empty() || status == "TRADING")
+        let hours_open = self.market_hours.as_ref().is_none_or(|hours| {
+            hours.status.trim().is_empty() || hours.status.eq_ignore_ascii_case("open")
+        });
+        hours_open
+            && (phase.is_empty() || phase == "trading")
+            && (status.is_empty() || status == "TRADING")
     }
 
     fn cutoff_time(&self) -> Option<u64> {
@@ -2179,6 +2186,19 @@ impl Simulator {
                 return;
             }
         };
+        if let Some(backend) = state.backend.as_ref()
+            && !backend.is_trading()
+        {
+            self.stats.skipped += 1;
+            debug!(
+                "spot {}: outside trading session phase={} status={} marketHours={:?}",
+                config.spot_target,
+                backend.phase,
+                backend.trading_status,
+                backend.market_hours.as_ref().map(|hours| &hours.status)
+            );
+            return;
+        }
         let Some(quote) = parse_state_quote(&state) else {
             self.stats.skipped += 1;
             return;
@@ -3281,6 +3301,22 @@ mod tests {
         let backend = state.backend.as_ref().unwrap();
         assert!(backend.is_trading());
         assert_eq!(backend.cutoff_time(), Some(1798185000000));
+        let closed: BackendSnap = serde_json::from_value(json!({
+            "product": "spot",
+            "phase": "closed",
+            "tradingStatus": "CLOSED",
+            "marketHours": {"status": "closed", "sessionPhase": "after_close"}
+        }))
+        .unwrap();
+        assert!(!closed.is_trading());
+        let closed_hours: BackendSnap = serde_json::from_value(json!({
+            "product": "spot",
+            "phase": "trading",
+            "tradingStatus": "TRADING",
+            "marketHours": {"status": "closed", "sessionPhase": "holiday"}
+        }))
+        .unwrap();
+        assert!(!closed_hours.is_trading());
         let quote = parse_state_quote(&state).unwrap();
         assert_eq!(quote.best_bid, dec!(44985.9));
         assert_eq!(quote.best_ask, dec!(45004));

@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use super::model::{
     AmendOrderRequest, AssetsResponse, BookView, CancelOrderRequest, DepthView, DeskOrder, EventId,
-    EventsResponse, NewLimitOrder, OpenOrderRow, OrderIntentResponse, OrdersView,
+    EventsResponse, MarketSession, NewLimitOrder, OpenOrderRow, OrderIntentResponse, OrdersView,
     PlaceBatchOutcome, PlaceBatchRequest, PlaceOrderRequest, PublicBackendsResponse,
     PublicBookResponse, PublicCatalogResponse, PublicTarget, StateResponse, SymbolConfig,
     SymbolView, WriteResponse,
@@ -90,19 +90,32 @@ impl DemoHttpClient {
     /// sanitized backends catalogue and each product's public exchange info,
     /// the book from `/api/v1/book`, own open orders from the owner-scoped
     /// openOrders endpoint and perp/delivery accounts from `/api/v1/perp/account`.
-    pub async fn state(&self, depth: u16) -> Result<StateResponse, VenueError> {
-        let backends: PublicBackendsResponse = self.get("/api/v1/backends", &[]).await?;
-        let target = backends
+    fn matches_target(&self, target: &PublicTarget) -> bool {
+        (!target.id.is_empty() && target.id.eq_ignore_ascii_case(&self.target))
+            || (!target.target_id.is_empty() && target.target_id.eq_ignore_ascii_case(&self.target))
+            || (!target.symbol.is_empty() && target.symbol.eq_ignore_ascii_case(&self.target))
+    }
+
+    fn find_target(&self, backends: PublicBackendsResponse) -> Result<PublicTarget, VenueError> {
+        backends
             .targets
             .into_iter()
-            .find(|target| {
-                (!target.id.is_empty() && target.id.eq_ignore_ascii_case(&self.target))
-                    || (!target.target_id.is_empty()
-                        && target.target_id.eq_ignore_ascii_case(&self.target))
-                    || (!target.symbol.is_empty()
-                        && target.symbol.eq_ignore_ascii_case(&self.target))
-            })
-            .ok_or_else(|| VenueError::MissingTarget(self.target.clone()))?;
+            .find(|target| self.matches_target(target))
+            .ok_or_else(|| VenueError::MissingTarget(self.target.clone()))
+    }
+
+    /// Poll the public audience catalogue for the target's current market
+    /// session (`phase`, `tradingStatus`, and exchange `marketHours`).
+    pub async fn market_session(&self) -> Result<MarketSession, VenueError> {
+        let backends: PublicBackendsResponse = self.get("/api/v1/backends", &[]).await?;
+        let target = self.find_target(backends)?;
+        Ok(MarketSession::from_target(&target))
+    }
+
+    pub async fn state(&self, depth: u16) -> Result<StateResponse, VenueError> {
+        let backends: PublicBackendsResponse = self.get("/api/v1/backends", &[]).await?;
+        let target = self.find_target(backends)?;
+        let market_session = MarketSession::from_target(&target);
         let product = target.product.clone();
         let symbol = self.symbol_view(&target, &product).await?;
         let book: PublicBookResponse = self
@@ -143,6 +156,7 @@ impl DemoHttpClient {
             },
             orders,
             perp,
+            market_session,
         })
     }
 
@@ -657,5 +671,60 @@ mod tests {
         assert!(requests[0].contains("userId=1000"));
         assert!(requests[1].starts_with("GET /fapi/v1/order?"));
         assert!(requests[1].contains("origClientOrderId=O-TEST-2"));
+    }
+
+    #[tokio::test]
+    async fn market_session_reads_target_market_hours_and_phase() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let backends = r#"{
+                "targets": [{
+                    "id": "spyiusd",
+                    "symbol": "SPYIUSD",
+                    "product": "spot",
+                    "phase": "closed",
+                    "tradingStatus": "CLOSED",
+                    "marketHours": {
+                        "timezone": "America/New_York",
+                        "openTime": "09:30",
+                        "closeTime": "16:00",
+                        "status": "closed",
+                        "sessionPhase": "before_open",
+                        "nextOpenTs": 1798557000000,
+                        "nextCloseTs": 1798580400000
+                    }
+                }]
+            }"#;
+            let exchange_info = r#"{"symbols":[{"symbol":"SPYIUSD","targetId":"spyiusd","baseAsset":"SPYI","quoteAsset":"USD","priceTick":"0.01","quantityStep":"1"}]}"#;
+            let book = r#"{"product":"spot","sequence":1,"depth":{"bids":[],"asks":[]}}"#;
+            let open_orders = "[]";
+            let bodies = [backends, backends, exchange_info, book, open_orders];
+            for body in bodies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 4096];
+                let _ = stream.read(&mut buffer).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = DemoHttpClient::new(&format!("http://{addr}"), "spyiusd", 1000).unwrap();
+        let session = client.market_session().await.unwrap();
+        assert!(!session.open);
+        assert_eq!(session.phase, "closed");
+        assert_eq!(session.trading_status, "CLOSED");
+        let hours = session.market_hours.as_ref().unwrap();
+        assert_eq!(hours.status, "closed");
+        assert_eq!(hours.session_phase, "before_open");
+        assert_eq!(hours.next_open_ts, Some(1_798_557_000_000));
+        assert!(session.describe().contains("closed"));
+        // State carries the same session snapshot.
+        let state = client.state(1).await.unwrap();
+        assert!(!state.market_session.open);
+        assert_eq!(state.product, "spot");
+        server.await.unwrap();
     }
 }

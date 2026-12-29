@@ -26,6 +26,82 @@ pub struct SymbolView {
     pub locked: bool,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketHours {
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default)]
+    pub open_time: String,
+    #[serde(default)]
+    pub close_time: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub session_phase: String,
+    #[serde(default)]
+    pub next_open_ts: Option<u64>,
+    #[serde(default)]
+    pub next_close_ts: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketSession {
+    pub open: bool,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub trading_status: String,
+    #[serde(default)]
+    pub market_hours: Option<MarketHours>,
+}
+
+impl MarketSession {
+    pub fn from_target(target: &PublicTarget) -> Self {
+        let phase = target.phase.trim().to_ascii_lowercase();
+        let phase_open = phase.is_empty()
+            || matches!(
+                phase.as_str(),
+                "trading" | "listed" | "ready" | "feed_pending" | "active" | "open"
+            );
+        let trading_status = target.trading_status.trim().to_ascii_uppercase();
+        let status_open = trading_status.is_empty() || trading_status == "TRADING";
+        let hours_open = target.market_hours.as_ref().is_none_or(|hours| {
+            hours.status.trim().is_empty() || hours.status.eq_ignore_ascii_case("open")
+        });
+        Self {
+            open: phase_open && status_open && hours_open,
+            phase: target.phase.clone(),
+            trading_status: target.trading_status.clone(),
+            market_hours: target.market_hours.clone(),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match &self.market_hours {
+            Some(hours) => format!(
+                "{} ({}, phase={}, next open={:?}, next close={:?})",
+                if self.open { "open" } else { "closed" },
+                hours.session_phase,
+                if self.phase.is_empty() {
+                    &self.trading_status
+                } else {
+                    &self.phase
+                },
+                hours.next_open_ts,
+                hours.next_close_ts
+            ),
+            None => format!(
+                "{} (phase={}, status={})",
+                if self.open { "open" } else { "closed" },
+                self.phase,
+                self.trading_status
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StateResponse {
     #[serde(default)]
@@ -35,6 +111,8 @@ pub struct StateResponse {
     pub orders: OrdersView,
     #[serde(default)]
     pub perp: Option<PerpView>,
+    #[serde(default)]
+    pub market_session: MarketSession,
 }
 
 /// Perpetual-only account, mark and position view returned by the demo API.
@@ -392,6 +470,8 @@ pub struct PublicTarget {
     pub quantity_step: Option<String>,
     #[serde(default)]
     pub price_decimals: Option<u32>,
+    #[serde(default)]
+    pub market_hours: Option<MarketHours>,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -703,6 +783,57 @@ mod tests {
         assert!(!is_maker_owned_client_id(Some("seq-19")));
         assert!(!is_maker_owned_client_id(Some("shard-sol-buy-1")));
         assert!(!is_maker_owned_client_id(None));
+    }
+
+    #[test]
+    fn market_session_combines_phase_status_and_calendar() {
+        let open = PublicTarget {
+            phase: "trading".to_string(),
+            trading_status: "TRADING".to_string(),
+            market_hours: Some(MarketHours {
+                timezone: "America/New_York".to_string(),
+                status: "open".to_string(),
+                session_phase: "regular".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let session = MarketSession::from_target(&open);
+        assert!(session.open);
+        assert!(session.describe().contains("open"));
+        let closed_by_phase = PublicTarget {
+            phase: "closed".to_string(),
+            trading_status: "CLOSED".to_string(),
+            ..open.clone()
+        };
+        assert!(!MarketSession::from_target(&closed_by_phase).open);
+        let closed_by_hours = PublicTarget {
+            phase: "trading".to_string(),
+            trading_status: "TRADING".to_string(),
+            market_hours: Some(MarketHours {
+                status: "closed".to_string(),
+                session_phase: "holiday".to_string(),
+                next_open_ts: Some(123),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let session = MarketSession::from_target(&closed_by_hours);
+        assert!(!session.open);
+        assert!(session.describe().contains("holiday"));
+        assert!(session.describe().contains("next open=Some(123)"));
+        let crypto = PublicTarget {
+            phase: "trading".to_string(),
+            trading_status: "TRADING".to_string(),
+            market_hours: None,
+            ..Default::default()
+        };
+        assert!(MarketSession::from_target(&crypto).open);
+        assert!(
+            MarketSession::from_target(&crypto)
+                .describe()
+                .contains("TRADING")
+        );
     }
 
     #[test]
