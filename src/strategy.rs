@@ -60,6 +60,9 @@ pub struct SpotMarketMakerConfig {
     pub recovery_initial_ms: u64,
     /// Maximum exponential recovery delay.
     pub recovery_max_ms: u64,
+    /// Rotate a resting order once its cached event history reaches this many
+    /// events (0 disables rotation).
+    pub order_rotate_events: usize,
 }
 
 impl SpotMarketMakerConfig {
@@ -81,6 +84,7 @@ impl SpotMarketMakerConfig {
             batch_placements: false,
             recovery_initial_ms: 1_000,
             recovery_max_ms: 30_000,
+            order_rotate_events: 4_096,
         }
     }
 }
@@ -137,6 +141,13 @@ fn amend_quantity_changed(cached: Decimal, filled: Decimal, target: Decimal) -> 
 #[derive(Clone, Copy, Debug)]
 struct ActiveOrder {
     client_order_id: ClientOrderId,
+    rotation_pending: bool,
+}
+
+/// Nautilus `OrderCore` retains every event for a live order forever. Rotating
+/// long-lived quotes onto fresh orders bounds that history and keeps RSS flat.
+fn order_needs_rotation(event_count: usize, threshold: usize) -> bool {
+    threshold > 0 && event_count >= threshold
 }
 
 /// Smoothly varies per-level sizes so the visible depth keeps changing.
@@ -415,14 +426,28 @@ impl SpotMarketMaker {
             let orders: Vec<OrderAny> = pending.into_iter().map(|(_, _, order)| order).collect();
             self.submit_order_list(orders, None, None, None)?;
             for (side, level, client_order_id) in placements {
-                self.set_active(side, level, Some(ActiveOrder { client_order_id }));
+                self.set_active(
+                    side,
+                    level,
+                    Some(ActiveOrder {
+                        client_order_id,
+                        rotation_pending: false,
+                    }),
+                );
             }
             return Ok(());
         }
         for (side, level, order) in pending {
             let client_order_id = order.client_order_id();
             self.submit_order(order, None, None, None)?;
-            self.set_active(side, level, Some(ActiveOrder { client_order_id }));
+            self.set_active(
+                side,
+                level,
+                Some(ActiveOrder {
+                    client_order_id,
+                    rotation_pending: false,
+                }),
+            );
         }
         Ok(())
     }
@@ -500,16 +525,40 @@ impl SpotMarketMaker {
                     order.price().map(|price| price.as_decimal()),
                     order.quantity().as_decimal(),
                     order.filled_qty().as_decimal(),
+                    order.event_count(),
                 )
             })
         };
         let cached = match state {
-            None | Some((true, _, _, _, _, _)) => {
+            None | Some((true, _, _, _, _, _, _)) => {
                 self.set_active(side, level, None);
                 return self.stage_level(side, level, target, instrument, pending);
             }
-            Some((_, true, _, _, _, _)) | Some((_, _, true, _, _, _)) => return Ok(()),
-            Some((false, false, false, price, quantity, filled)) => (price, quantity, filled),
+            Some((_, true, _, _, _, _, _)) | Some((_, _, true, _, _, _, _)) => return Ok(()),
+            Some((false, false, false, price, quantity, filled, event_count)) => {
+                if order_needs_rotation(event_count, self.config.order_rotate_events) {
+                    if !current.rotation_pending {
+                        log::info!(
+                            "rotating order {} after {} cached events",
+                            current.client_order_id,
+                            event_count
+                        );
+                        self.set_active(
+                            side,
+                            level,
+                            Some(ActiveOrder {
+                                rotation_pending: true,
+                                ..current
+                            }),
+                        );
+                    }
+                    // Keep the slot until the canceled event clears it so a
+                    // fresh order cannot overlap the old one on the book.
+                    self.cancel_order(current.client_order_id, None, None)?;
+                    return Ok(());
+                }
+                (price, quantity, filled)
+            }
         };
 
         match target {
@@ -801,6 +850,15 @@ mod tests {
         // Above the filled quantity, normal size updates still amend.
         assert!(amend_quantity_changed(dec!(1.07), dec!(1.00), dec!(1.01)));
         assert!(!amend_quantity_changed(dec!(1.01), dec!(1.00), dec!(1.01)));
+    }
+
+    #[test]
+    fn order_rotation_triggers_at_event_threshold() {
+        assert!(!order_needs_rotation(0, 4_096));
+        assert!(!order_needs_rotation(4_095, 4_096));
+        assert!(order_needs_rotation(4_096, 4_096));
+        assert!(order_needs_rotation(10_000, 4_096));
+        assert!(!order_needs_rotation(usize::MAX, 0));
     }
 
     #[test]

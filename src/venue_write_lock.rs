@@ -8,7 +8,9 @@ use anyhow::{Result, bail};
 use std::io::Write;
 
 const STALE_AFTER: Duration = Duration::from_secs(30);
-const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+// Short retry interval lets a waiting process win the brief gap another
+// writer leaves between consecutive local writes.
+const RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Cross-process lock for serializing perpetual venue writes.
 ///

@@ -53,6 +53,9 @@ use crate::{
 };
 
 const VENUE_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+// A burst of FIFO local writers would otherwise hand the file lease directly
+// from one task to the next, starving an external process that polls for it.
+const WRITE_LOCK_HANDOFF_GAP: Duration = Duration::from_millis(5);
 const EVENT_POLL_FALLBACK_MS: u64 = 250;
 const EVENT_RECONCILE_MS: u64 = 1_000;
 const ACCOUNT_RECONCILE_MS: u64 = 10_000;
@@ -169,7 +172,12 @@ impl DemoExecutionClient {
         // each other on the cross-process lease file.
         let queue_guard = Arc::clone(queue).lock_owned().await;
         let file_lock = match path {
-            Some(path) => Some(VenueWriteLock::acquire(path, VENUE_WRITE_LOCK_TIMEOUT).await?),
+            Some(path) => {
+                // Leave a short contention window after the previous local
+                // writer releases the lease so external contenders are served.
+                tokio::time::sleep(WRITE_LOCK_HANDOFF_GAP).await;
+                Some(VenueWriteLock::acquire(path, VENUE_WRITE_LOCK_TIMEOUT).await?)
+            }
             None => None,
         };
         Ok((queue_guard, file_lock))
@@ -1946,6 +1954,17 @@ fn forget_vanished_order(
     );
 }
 
+fn is_transient_intent_not_found(error: &VenueError) -> bool {
+    matches!(
+        error,
+        VenueError::Api {
+            status,
+            kind: Some(kind),
+            ..
+        } if status.as_u16() == 404 && kind == "order_not_found"
+    )
+}
+
 async fn wait_for_intent(
     http: &DemoHttpClient,
     intent_id: &str,
@@ -1955,7 +1974,13 @@ async fn wait_for_intent(
     // Keep the venue-write lock holder bounded to a real 5 second deadline.
     // A genuinely unresolved intent is retried by the strategy instead of
     // monopolizing the venue lock.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    // The perp ledger's read-after-write guard can serve one status read from
+    // a follower that is one command behind, returning order_not_found right
+    // after a successful submit. Allow a short grace window for a retry
+    // instead of rejecting a healthy order.
+    let not_found_grace = started + Duration::from_millis(500);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1963,6 +1988,16 @@ async fn wait_for_intent(
         }
         let intent = match tokio::time::timeout(remaining, http.order_intent(intent_id)).await {
             Ok(Ok(intent)) => intent,
+            Ok(Err(error))
+                if is_transient_intent_not_found(&error) && Instant::now() < not_found_grace =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("intent {intent_id} did not complete within 5 seconds");
+                }
+                tokio::time::sleep(Duration::from_millis(20).min(remaining)).await;
+                continue;
+            }
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => bail!("intent {intent_id} did not complete within 5 seconds"),
         };
@@ -2921,6 +2956,31 @@ mod tests {
     fn missing_ledger_intent_covers_perp_orders() {
         assert!(missing_ledger_intent("no perp order for sequence 200"));
         assert!(missing_ledger_intent("no spot order for sequence 7"));
+    }
+
+    #[test]
+    fn only_not_found_order_status_errors_are_retried() {
+        let api = |status: u16, kind: Option<&str>| VenueError::Api {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            kind: kind.map(ToOwned::to_owned),
+            message: "no perp intent".into(),
+        };
+        assert!(is_transient_intent_not_found(&api(
+            404,
+            Some("order_not_found")
+        )));
+        assert!(!is_transient_intent_not_found(&api(
+            404,
+            Some("perp_instrument_missing")
+        )));
+        assert!(!is_transient_intent_not_found(&api(
+            400,
+            Some("order_not_found")
+        )));
+        assert!(!is_transient_intent_not_found(&api(
+            503,
+            Some("order_not_found")
+        )));
     }
 
     #[test]

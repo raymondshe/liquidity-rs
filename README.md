@@ -29,7 +29,7 @@ All four can run at the same time; they use separate logs and processes.
 ## Current scope
 
 - Custom out-of-tree Nautilus data and execution factories; no Python or PyO3.
-- Instrument bootstrap: spot/perpetual from `/demo/api/state`; options discover contracts through `/eapi/v1/exchangeInfo` and `/options/v1/chain`.
+- Instrument bootstrap: spot/perpetual compose `/api/v1/backends`, `/api/v3/exchangeInfo` or `/fapi/v1/exchangeInfo`, `/api/v1/book`, owner-scoped open orders and `/api/v1/perp/account`; options discover contracts through `/eapi/v1/exchangeInfo` and `/options/v1/chain`.
 - Spot builds a `CurrencyPair`, perpetual builds a `CryptoPerpetual`; options are discovered per contract.
 - Spot/perpetual reconnecting Binance-style `/md/ws` market data with depth-sequence validation, quote ticks, trade ticks, and the perpetual `@markPrice@1s` stream.
 - Private WebSocket order/fill/asset updates for spot/perp and delivery, options `SNAPSHOT`/`OVERVIEW_PATCH` account+position+order updates, delivery public mark/book streams, automatic reconnect with cursor/sequence replay and exponential backoff, and REST fallback/reconciliation whenever a stream degrades.
@@ -161,7 +161,7 @@ Every cycle the engine reads `/eapi/v1/exchangeInfo` and:
 Options collateral is USD and lives in the options margin account. Deposit from spot with:
 
 ```shell
-curl -sS -X POST http://127.0.0.1:8080/demo/api/wallet/transfer \
+curl -sS -X POST http://127.0.0.1:8080/api/v1/wallet/transfer \
   -H 'Content-Type: application/json' \
   -H 'X-Demo-Action: submit' \
   -d '{"user_id":1,"target":"QQQ-261225-640-C","from":"spot","to":"options","amount":"900000","client_transfer_id":"options-fund-1"}'
@@ -176,13 +176,14 @@ Coverage is budget-limited: the engine keeps a broad ATM-weighted subset rather 
 - Fair value is the chain mark, refreshed every second; the underlying price comes from `/options/v1/mark`.
 - A configurable **crossing buffer** (3 ticks by default) keeps a bid below the live best ask and an ask above the live best bid. It reads the contract's live book immediately before each place/amend; the chain `bid`/`ask` are theoretical, not the matching-engine book.
 - If an amend still returns `amend_would_cross`, the engine cancels the old order and re-places at the buffered price on the next cycle instead of retrying the same crossing amend.
+- Transient amend failures back off exponentially per order with throttled warnings; a terminal/vanished-order race (`options_unknown_order`) clears the stale quote immediately for replacement on the next cycle.
 - Rejected orders already in the ledger are immutable history. The buffer stops new `amend_would_cross` rows; it cannot delete old ones.
 - Open orders, account collateral and positions come from the private options `SNAPSHOT`/`OVERVIEW_PATCH` stream; REST overview and open-order reconciliation remain the fallback when the stream is unavailable or during periodic reconciliation (every `OPTIONS_RECONCILE_EVERY` cycles). Startup cancels all user options orders for a clean book.
 - Delta hedging, portfolio/SPAN margin, and funding/PnL attribution are not implemented; the venue handles premium, settlement and margin.
 
 ## Delivery futures market maker
 
-The delivery engine discovers inverse coin-margined BTC/ETH quarterly targets from `/api/v1/backends`, reads marks/books from the public `/md/ws` stream and account positions/order/fill updates from the private desk WebSocket (with periodic `/api/v1/state` reconciliation and immediate REST fallback if either stream degrades), and quotes post-only orders through the shared `/api/v1/orders` API with `volume_unit:"base"` (integer contracts). Collateral and contract margin are denominated in the base coin.
+The delivery engine discovers inverse coin-margined BTC/ETH quarterly targets from `/api/v1/backends`, reads marks/books from the public `/md/ws` stream and account positions/order/fill updates from the private desk WebSocket (with periodic `/api/v1/backends` + `/api/v1/book` + `/api/v1/perp/account` reconciliation and immediate REST fallback if either stream degrades), and quotes post-only orders through the shared `/api/v1/orders` API with `volume_unit:"base"` (integer contracts). Collateral and contract margin are denominated in the base coin.
 
 ```shell
 DELIVERY_TRADING_ENABLED=true \
@@ -210,7 +211,7 @@ Observe only with `DELIVERY_TRADING_ENABLED=false`; the engine still logs the fa
 
 ## Trade simulator
 
-`src/bin/trade_sim.rs` is a BFF-only volume simulator for every asset type. Each cycle it reads the live book from `/demo/api/state?target=…` and generates a round-trip print on dedicated simulator account `9002`. For **spot** it posts a post-only quote one tick inside the live spread and immediately takes it from the same user at the same price, so it never partially fills or races the fast-amending market maker. For **perpetual**, **options** and **delivery** it sends a marketable IOC limit order at the opposite best quote — buy at the best ask, sell at the best bid — sized to the lesser of its configured size and the best-level volume (or the whole best level with `SIM_TAKE_FULL_LEVEL`), closing with `reduce_only` when a position is open. Options rotate round-robin across every `TRADING` QQQ contract discovered from `/eapi/v1/exchangeInfo`, dropping contracts inside the pre-expiry cutoff (`SIM_OPTIONS_EXPIRY_CUTOFF_SECS`, 300s default) and rolling to the newly listed settlement-date chain automatically; a pinned `SIM_OPTIONS_CONTRACTS` list falls back to the active trading set once all pins expire. Delivery targets are discovered from `/api/v1/backends`, deduplicated, rotated round-robin and dropped inside `SIM_DELIVERY_CUTOFF_SECS`; account 9002 is funded in base coin (BTC/ETH) from its spot balance through `/demo/api/wallet/transfer` when delivery collateral is low.
+`src/bin/trade_sim.rs` is a BFF-only volume simulator for every asset type. Each cycle it composes the live book and target metadata from `/api/v1/backends`, `/api/v1/book`, the product exchange-info/contracts endpoints and `/api/v1/perp/account` (perp/delivery), then generates a round-trip print on dedicated simulator account `9002`. For **spot** it posts a post-only quote one tick inside the live spread and immediately takes it from the same user at the same price, so it never partially fills or races the fast-amending market maker. For **perpetual**, **options** and **delivery** it sends a marketable IOC limit order at the opposite best quote — buy at the best ask, sell at the best bid — sized to the lesser of its configured size and the best-level volume (or the whole best level with `SIM_TAKE_FULL_LEVEL`), closing with `reduce_only` when a position is open. Options rotate round-robin across every `TRADING` QQQ contract discovered from `/eapi/v1/exchangeInfo`, dropping contracts inside the pre-expiry cutoff (`SIM_OPTIONS_EXPIRY_CUTOFF_SECS`, 300s default) and rolling to the newly listed settlement-date chain automatically; a pinned `SIM_OPTIONS_CONTRACTS` list falls back to the active trading set once all pins expire. Delivery targets are discovered from `/api/v1/backends`, deduplicated, rotated round-robin and dropped inside `SIM_DELIVERY_CUTOFF_SECS`; account 9002 is funded in base coin (BTC/ETH) from its spot balance through `/api/v1/wallet/transfer` when delivery collateral is low.
 
 ```shell
 SIM_TRADING_ENABLED=true \
@@ -221,7 +222,7 @@ RUST_LOG=info \
 cargo run --bin trade_sim
 ```
 
-It uses BFF HTTP endpoints only: `/demo/api/state` for books, `/demo/api/orders` for spot/perp, `/api/v1/orders` and `/api/v1/orders/{intent_id}` for delivery, `/options/v1/orders` for options, and `/demo/api/wallet/transfer` for optional options/delivery collateral top-up. The taker defaults to dedicated account `9002`; when that account's options collateral is low it deposits from the same account's spot quote balance, and when delivery collateral is low it deposits the base coin from spot. Empty books are reported as skipped cycles and retried on the next tick. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; startup and a periodic sweep cancel only stale resting orders whose `clientOrderId` starts with `trade-sim-` on that account, so manual orders sharing the account can never be cancelled. Empty/unrecognized client ids are left untouched. On a shared host the maker and simulator serialize venue writes per target through a lock file (`liquidity-rs-<target>.venue.lock` in the system temp directory), which prevents a fill from racing an in-flight amend in the local ledger for spot, perp and delivery. Run the spot maker, perp maker, delivery maker, options maker and trade simulator under `scripts/supervise-bots.sh` to restart crashed children automatically and rotate oversized logs on restart. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
+It uses public/BFF HTTP endpoints only: `/api/v1/backends`, `/api/v1/book`, `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`, `/delivery/v1/contracts`, `/options/v1/contract` and `/api/v1/perp/account` for metadata/books, `/api/v3/openOrders` and `/fapi/v1/openOrders` for open orders, `/api/v1/orders`, `/api/v1/orders/{intent_id}`, `/api/v1/orders/cancel` and `/api/v1/orders/amend` for spot/perp/delivery, `/options/v1/orders` for options, and `/api/v1/wallet/transfer` for optional options/delivery collateral top-up. The taker defaults to dedicated account `9002`; when that account's options collateral is low it deposits from the same account's spot quote balance, and when delivery collateral is low it deposits the base coin from spot. Empty books are reported as skipped cycles and retried on the next tick. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; startup and a periodic sweep cancel only stale resting orders whose `clientOrderId` starts with `trade-sim-` on that account, so manual orders sharing the account can never be cancelled. Empty/unrecognized client ids are left untouched. On a shared host the maker and simulator serialize venue writes per target through a lock file (`liquidity-rs-<target>.venue.lock` in the system temp directory), which prevents a fill from racing an in-flight amend in the local ledger for spot, perp and delivery. Consecutive maker writes leave a short handoff gap on the lease so the simulator is not starved behind a burst of queued amends. Run the spot maker, perp maker, delivery maker, options maker and trade simulator under `scripts/supervise-bots.sh` to restart crashed children automatically and rotate oversized logs on restart. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
 
 ## Configuration
 
@@ -245,7 +246,7 @@ set +a
 | `DEMO_TARGET` | `gbpusd` | Spot/perp venue target |
 | `DEMO_USER_ID` | `9001` | Dedicated bot ledger user (manual traders use reserved IDs 1–4) |
 | `MM_TRADING_ENABLED` | `false` | Spot/perp order submission |
-| `LIQUIDITY_LOG_LEVEL` | `info` | Nautilus logger level (`NAUTILUS_LOG` overrides the full logger spec; by default the benign `nautilus_model::types::quantity` warnings are suppressed) |
+| `LIQUIDITY_LOG_LEVEL` | `info` | Nautilus logger level (`NAUTILUS_LOG` overrides the full logger spec; by default the benign `nautilus_model::types::quantity` warnings and per-event INFO logs from `nautilus_trading::strategy`, `nautilus_execution::engine` and `nautilus_portfolio::portfolio` are suppressed) |
 
 ### Spot and perpetual
 
@@ -265,6 +266,7 @@ set +a
 | `MM_CANCEL_STALE_ON_START` | `true` | Cancel the target's stale orders before quoting |
 | `MM_RECOVERY_INITIAL_MS` | `1000` | Initial venue recovery backoff |
 | `MM_RECOVERY_MAX_MS` | `30000` | Maximum venue recovery backoff |
+| `MM_ORDER_ROTATE_EVENTS` | `4096` | Cancel and replace a resting order once its cached Nautilus event history reaches this size (`0` disables) |
 
 ### Options
 
@@ -364,6 +366,7 @@ set +a
 ## Order lifecycle and recovery
 
 - **Startup sweep** — with trading enabled, the market-maker bots use dedicated accounts (`9001` for spot/perp/delivery, `9003` for options) and cancel resting orders on that account/target before quoting. The trade simulator (`9002`) only cancels stale `trade-sim-` client ids; manual traders keep reserved accounts `1–4` (the terminal defaults to clean demo user `1`). The quickstart ledger seed funds both `0–9` and the bot accounts `9001–9003`.
+- **Live-order rotation and history purge** — Nautilus keeps an unbounded event list on each live `OrderAny`, so a continuously amended order grows without bound. Once a resting spot/perp order reaches `MM_ORDER_ROTATE_EVENTS` cached events (4096 default, `0` disables), the strategy cancels it, keeps the ladder slot until the cancel event frees it, and lets the next requote place a fresh order. Terminal orders and account events are purged on a 5-minute cadence (closed orders after a 1-minute buffer, account events older than 60 minutes).
 - **Perpetual orphan sweep** — every 30 seconds the Nautilus execution adapter cancels venue orders older than 10 seconds that are not in its current sequence map. This cleans up after BFF port-forward outages or interrupted amends.
 - **Perpetual amend sequences** — the venue reports an intermediate ledger sequence before the engine binds the replacement. The adapter waits for the `amended` event (or resolves the live sequence from venue state) before the next amend.
 - **Options reconciliation** — open orders are read from the global options order feed every five cycles; quotes missing from the feed are dropped.
@@ -373,7 +376,7 @@ set +a
 
 ## Operations
 
-Logs:
+Logs default to suppressing the high-volume per-event INFO streams from Nautilus (`nautilus_trading::strategy`, `nautilus_execution::engine`, `nautilus_portfolio::portfolio`) plus the benign `nautilus_model::types::quantity` warning; set `NAUTILUS_LOG` to a full logger spec to inspect them. Application (`liquidity_rs`) logs remain at `LIQUIDITY_LOG_LEVEL`/`RUST_LOG`.
 
 | Process | Log |
 |---|---|
@@ -459,18 +462,18 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 - Options stress margin is conservative and does not net positions; full two-sided coverage of every active contract needs ~`$1.8–1.9M`.
 - Rejected options orders are immutable ledger history. The live-book crossing buffer prevents new `amend_would_cross`/`post_only_would_cross` rows but cannot delete old ones.
 - Options delta hedging, portfolio/SPAN margin and funding/PnL attribution are not implemented.
-- HTTP 4xx responses are explicit rejections. Timeouts and 5xx remain unresolved for recovery instead of being reported as rejected.
+- HTTP 4xx responses are explicit rejections. Timeouts and 5xx remain unresolved for recovery instead of being reported as rejected. A 404 `order_not_found` from an intent status poll is retried for up to 500 ms before failing because the perp ledger's read-after-write guard can briefly return a stale follower read after submit.
 - This is an initial local integration, not a production-certified low-latency deployment. Measure wire-to-quote and fill-to-hedge latency before making performance claims.
 
 ## Troubleshooting
 
 | Symptom | Check |
 |---|---|
-| Terminal shows no orders | `pgrep` bots; curl `http://127.0.0.1:8080/demo/api/state`; check the 8080 port-forward |
+| Terminal shows no orders | `pgrep` bots; curl `/api/v1/backends` and `/api/v1/book?target=gbpusd`; check the 8080 port-forward |
 | Perp book has stale bids/no asks | Restart the perp bot; startup sweep clears the target, orphan sweep cleans runtime leftovers |
 | Perp book empty / not quoting | Check `perp.mark.timestamp_ms` age and `/md/ready`; mark-risk 503s are retried, restore the mark source if stale |
 | Spot/perp duplicate orders after an outage | Restart the bot; `MM_CANCEL_STALE_ON_START=true` cancels the stale ladder |
-| Options order shows `Rejected` | Inspect `/demo/api/events?target=<symbol>`; `amend_would_cross`/`post_only_would_cross` rows are historical, new ones are clamped to the live book |
+| Options order shows `Rejected` | Inspect `/api/v1/events?target=<symbol>`; `amend_would_cross`/`post_only_would_cross` rows are historical, new ones are clamped to the live book |
 | Options place fails `insufficient_collateral` | The margin budget is exhausted; deposit more USD or reduce open orders |
 | Options chain missing | Check the venue status; the engine adds the chain automatically once its contracts are `TRADING` and inside the horizon |
 | Delivery target idle | Check `perp.mark.timestamp_ms` age/health and target `phase`/`tradingStatus`; stale marks or non-trading phases cancel quotes |

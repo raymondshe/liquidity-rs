@@ -29,6 +29,8 @@ use crate::{
 };
 
 const DEFAULT_ASSET_LIST: &str = "spot,perp,options,delivery";
+// Covers one slow maker write (HTTP timeout plus intent wait).
+const TRADE_SIM_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Asset {
@@ -2202,7 +2204,7 @@ impl Simulator {
             return;
         }
         let _lock = match self.spot_write_lock.as_ref() {
-            Some(path) => match VenueWriteLock::acquire(path, Duration::from_secs(10)).await {
+            Some(path) => match VenueWriteLock::acquire(path, TRADE_SIM_WRITE_LOCK_TIMEOUT).await {
                 Ok(lock) => Some(lock),
                 Err(error) => {
                     self.asset_failure(Asset::Spot);
@@ -2409,7 +2411,7 @@ impl Simulator {
             return;
         }
         let _lock = match self.perp_write_lock.as_ref() {
-            Some(path) => match VenueWriteLock::acquire(path, Duration::from_secs(10)).await {
+            Some(path) => match VenueWriteLock::acquire(path, TRADE_SIM_WRITE_LOCK_TIMEOUT).await {
                 Ok(lock) => Some(lock),
                 Err(error) => {
                     self.asset_failure(Asset::Perp);
@@ -2561,7 +2563,7 @@ impl Simulator {
             .entry(target.to_string())
             .or_insert_with(|| default_venue_lock_path(target))
             .clone();
-        let _lock = match VenueWriteLock::acquire(&lock_path, Duration::from_secs(10)).await {
+        let _lock = match VenueWriteLock::acquire(&lock_path, TRADE_SIM_WRITE_LOCK_TIMEOUT).await {
             Ok(lock) => lock,
             Err(error) => {
                 self.asset_failure(Asset::Delivery);

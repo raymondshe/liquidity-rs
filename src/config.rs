@@ -31,6 +31,9 @@ pub struct MarketMakerConfig {
     pub recovery_initial_ms: u64,
     /// Maximum exponential recovery delay.
     pub recovery_max_ms: u64,
+    /// Rotate a resting order once its cached event history reaches this many
+    /// events (0 disables rotation).
+    pub order_rotate_events: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +59,7 @@ impl Config {
         let depth_refresh_ms = parse_env("MM_DEPTH_REFRESH_MS", "4000")?;
         let recovery_initial_ms = parse_env("MM_RECOVERY_INITIAL_MS", "1000")?;
         let recovery_max_ms = parse_env("MM_RECOVERY_MAX_MS", "30000")?;
+        let order_rotate_events = parse_env("MM_ORDER_ROTATE_EVENTS", "4096")?;
         if order_size <= Decimal::ZERO
             || max_position < order_size
             || half_spread <= Decimal::ZERO
@@ -95,6 +99,7 @@ impl Config {
                 cancel_stale_on_start: parse_bool_env("MM_CANCEL_STALE_ON_START", true)?,
                 recovery_initial_ms,
                 recovery_max_ms,
+                order_rotate_events,
             },
         })
     }

@@ -319,6 +319,7 @@ struct Engine {
     startup_sweep_done: bool,
     pending_cancels: Vec<Action>,
     place_backoff: HashMap<(String, Side), PlaceBackoff>,
+    amend_backoff: HashMap<String, PlaceBackoff>,
     live: Arc<Mutex<OptionsLiveCache>>,
     health: StreamHealth,
     seq_cursor: SharedSeqCursor,
@@ -343,6 +344,7 @@ impl Engine {
             startup_sweep_done: false,
             pending_cancels: Vec::new(),
             place_backoff: HashMap::new(),
+            amend_backoff: HashMap::new(),
             live: Arc::new(Mutex::new(OptionsLiveCache::default())),
             health: StreamHealth::default(),
             seq_cursor: SharedSeqCursor::new(0),
@@ -1390,7 +1392,10 @@ impl Engine {
                     side: Side::Buy,
                     order_id: quote.order_id.clone(),
                 }),
-                (Some(price), Some(quote)) if (price - quote.price).abs() >= tick => {
+                (Some(price), Some(quote))
+                    if (price - quote.price).abs() >= tick
+                        && !self.amend_backoff_active(&quote.order_id, now) =>
+                {
                     actions.push(Action::Amend {
                         symbol: contract.symbol.clone(),
                         side: Side::Buy,
@@ -1422,7 +1427,10 @@ impl Engine {
                     side: Side::Sell,
                     order_id: quote.order_id.clone(),
                 }),
-                (Some(price), Some(quote)) if (price - quote.price).abs() >= tick => {
+                (Some(price), Some(quote))
+                    if (price - quote.price).abs() >= tick
+                        && !self.amend_backoff_active(&quote.order_id, now) =>
+                {
                     actions.push(Action::Amend {
                         symbol: contract.symbol.clone(),
                         side: Side::Sell,
@@ -1460,6 +1468,12 @@ impl Engine {
     fn place_backoff_active(&self, symbol: &str, side: Side, now_ms: u64) -> bool {
         self.place_backoff
             .get(&(symbol.to_string(), side))
+            .is_some_and(|backoff| backoff.retry_at_ms > now_ms)
+    }
+
+    fn amend_backoff_active(&self, order_id: &str, now_ms: u64) -> bool {
+        self.amend_backoff
+            .get(order_id)
             .is_some_and(|backoff| backoff.retry_at_ms > now_ms)
     }
 
@@ -1718,6 +1732,54 @@ impl Engine {
                     Some(_) => {}
                 }
             }
+            if result.kind == ActionKind::Amend {
+                match (&result.error, result.order_id.as_deref()) {
+                    (None, Some(order_id)) => {
+                        self.amend_backoff.remove(order_id);
+                    }
+                    (Some(error), Some(order_id))
+                        if crossing_error(error) || is_unknown_order_message(error) =>
+                    {
+                        self.amend_backoff.remove(order_id);
+                    }
+                    (Some(error), Some(order_id)) => {
+                        let now = now_ms();
+                        let backoff = self.amend_backoff.entry(order_id.to_string()).or_insert(
+                            PlaceBackoff {
+                                attempts: 0,
+                                retry_at_ms: 0,
+                                last_log_ms: 0,
+                            },
+                        );
+                        backoff.attempts = backoff.attempts.saturating_add(1);
+                        let shift = backoff.attempts.saturating_sub(1).min(4);
+                        let delay = PLACE_BACKOFF_INITIAL_MS
+                            .saturating_mul(1u64 << shift)
+                            .min(PLACE_BACKOFF_MAX_MS);
+                        backoff.retry_at_ms = now.saturating_add(delay);
+                        let should_log = backoff.attempts == 1
+                            || now.saturating_sub(backoff.last_log_ms)
+                                >= PLACE_FAILURE_LOG_INTERVAL_MS;
+                        if should_log {
+                            backoff.last_log_ms = now;
+                            log::warn!(
+                                "options amend failed {} {} order {order_id} (attempt {}, retry in {delay}ms): {error}",
+                                result.symbol,
+                                result.side.as_str(),
+                                backoff.attempts
+                            );
+                        } else {
+                            log::debug!(
+                                "options amend failed {} {} order {order_id} (attempt {}, retry in {delay}ms): {error}",
+                                result.symbol,
+                                result.side.as_str(),
+                                backoff.attempts
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let Some(state) = self.contracts.get_mut(&result.symbol) else {
                 continue;
             };
@@ -1770,17 +1832,22 @@ impl Engine {
                                     order_id: quote.order_id,
                                 });
                             }
+                            log::debug!(
+                                "options amend crossed {} {}: {error}",
+                                result.symbol,
+                                result.side.as_str()
+                            );
                         } else if is_unknown_order_message(&error) {
                             match result.side {
                                 Side::Buy => state.bid = None,
                                 Side::Sell => state.ask = None,
                             }
+                            log::debug!(
+                                "options amend vanished {} {}: {error}",
+                                result.symbol,
+                                result.side.as_str()
+                            );
                         }
-                        log::debug!(
-                            "options amend failed {} {}: {error}",
-                            result.symbol,
-                            result.side.as_str()
-                        );
                     }
                 },
                 ActionKind::Cancel => {
@@ -1793,6 +1860,15 @@ impl Engine {
                 }
             }
         }
+        let tracked: HashSet<String> = self
+            .contracts
+            .values()
+            .flat_map(|state| [state.bid.as_ref(), state.ask.as_ref()])
+            .flatten()
+            .map(|quote| quote.order_id.clone())
+            .collect();
+        self.amend_backoff
+            .retain(|order_id, _| tracked.contains(order_id));
         self.pending_cancels.extend(cancels);
     }
 
@@ -2867,6 +2943,79 @@ mod tests {
             .expect("sell backoff recorded");
         assert_eq!(backoff.attempts, 1);
         assert!(backoff.retry_at_ms > now_ms());
+    }
+
+    #[test]
+    fn failed_amends_back_off_until_success() {
+        let mut engine = engine();
+        engine.cycles = 2;
+        engine.available = dec!(10_000_000);
+        let state = ContractState {
+            contract: contract(),
+            bid: Some(QuoteState {
+                order_id: "order-bid".into(),
+                price: dec!(0.01),
+            }),
+            ask: Some(QuoteState {
+                order_id: "order-ask".into(),
+                price: dec!(100),
+            }),
+            position: dec!(0),
+        };
+        let desired_bid = engine.desired_quotes(&state).0.expect("desired bid");
+        let symbol = state.contract.symbol.clone();
+        engine.contracts.insert(symbol.clone(), state);
+
+        engine.apply_results(vec![ActionResult {
+            symbol: symbol.clone(),
+            side: Side::Buy,
+            kind: ActionKind::Amend,
+            order_id: Some("order-bid".into()),
+            price: Some(desired_bid),
+            error: Some("options API error (400): stale_risk".into()),
+            not_trading: false,
+        }]);
+        let backoff = engine
+            .amend_backoff
+            .get("order-bid")
+            .expect("bid amend backoff recorded");
+        assert_eq!(backoff.attempts, 1);
+        assert!(backoff.retry_at_ms > now_ms());
+        let actions = engine.plan_actions();
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::Amend { order_id, .. } if order_id == "order-bid"
+        )));
+
+        engine.apply_results(vec![ActionResult {
+            symbol: symbol.clone(),
+            side: Side::Buy,
+            kind: ActionKind::Amend,
+            order_id: Some("order-bid".into()),
+            price: Some(desired_bid),
+            error: None,
+            not_trading: false,
+        }]);
+        assert!(!engine.amend_backoff.contains_key("order-bid"));
+        assert_eq!(
+            engine.contracts[&symbol]
+                .bid
+                .as_ref()
+                .map(|quote| quote.price),
+            Some(desired_bid)
+        );
+
+        engine.apply_results(vec![ActionResult {
+            symbol,
+            side: Side::Sell,
+            kind: ActionKind::Amend,
+            order_id: Some("order-ask".into()),
+            price: Some(dec!(99)),
+            error: Some("options rejected: unknown_order (options_unknown_order)".to_string()),
+            not_trading: false,
+        }]);
+        assert!(engine.contracts.values().next().unwrap().ask.is_none());
+        assert!(engine.amend_backoff.is_empty());
     }
 
     #[test]

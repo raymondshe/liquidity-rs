@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use log::LevelFilter;
 use nautilus_common::{enums::Environment, logging::logger::LoggerConfig};
 use nautilus_core::time::get_atomic_clock_realtime;
-use nautilus_live::node::LiveNode;
+use nautilus_live::{config::LiveExecutionEngineConfig, node::LiveNode};
 use nautilus_model::{
     identifiers::{StrategyId, TraderId},
     instruments::Instrument,
@@ -127,6 +127,7 @@ async fn main() -> Result<()> {
     strategy_config.batch_placements = true;
     strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
     strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
+    strategy_config.order_rotate_events = config.market_maker.order_rotate_events;
     if perpetual {
         strategy_config.base.strategy_id = Some(StrategyId::from("PERP_MM-001"));
         strategy_config.reference_price = Some(reference_price.clone());
@@ -185,9 +186,13 @@ async fn main() -> Result<()> {
         .unwrap_or(LevelFilter::Info);
     // Nautilus 0.69.0's risk engine uses saturating subtraction while sizing
     // quantity-reduction deltas, producing benign warnings on every size
-    // decrease. Suppress that module by default; NAUTILUS_LOG can override.
-    let log_spec = std::env::var("NAUTILUS_LOG")
-        .unwrap_or_else(|_| format!("stdout={stdout_level};nautilus_model::types::quantity=Off"));
+    // decrease. The trading, execution and portfolio modules log every event,
+    // account update and command at INFO, which dominates multi-GB bot logs.
+    // Suppress those by default; NAUTILUS_LOG overrides the full spec.
+    let default_log_spec = format!(
+        "stdout={stdout_level};nautilus_model::types::quantity=Off;nautilus_trading::strategy=Warn;nautilus_execution::engine=Warn;nautilus_portfolio::portfolio=Warn"
+    );
+    let log_spec = std::env::var("NAUTILUS_LOG").unwrap_or(default_log_spec);
     let mut logging = LoggerConfig::from_spec(&log_spec).unwrap_or_else(|error| {
         eprintln!(
             "invalid NAUTILUS_LOG spec ({error}); falling back to LIQUIDITY_LOG_LEVEL={stdout_level}"
@@ -198,9 +203,19 @@ async fn main() -> Result<()> {
         }
     });
     logging.use_tracing = true;
+    // Live orders are rotated by the strategy; purge terminal orders and
+    // account events so closed-order history cannot grow without bound.
+    let exec_engine_config = LiveExecutionEngineConfig {
+        purge_closed_orders_interval_mins: Some(5),
+        purge_closed_orders_buffer_mins: Some(1),
+        purge_account_events_interval_mins: Some(5),
+        purge_account_events_lookback_mins: Some(60),
+        ..Default::default()
+    };
     let mut node = LiveNode::builder(TraderId::from("LIQUIDITY-001"), Environment::Live)?
         .with_name("LIQUIDITY-RS-001")
         .with_logging(logging)
+        .with_exec_engine_config(exec_engine_config)
         .add_data_client(
             None,
             Box::new(DemoDataClientFactory),
