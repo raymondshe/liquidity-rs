@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
+    enums::CurrencyType,
     identifiers::{InstrumentId, Symbol},
     instruments::{CryptoPerpetual, CurrencyPair, InstrumentAny},
     types::{Currency, Price, Quantity},
@@ -8,7 +9,33 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use super::MATCHENGINE_VENUE;
-use crate::venue::model::SymbolConfig;
+use crate::venue::model::{Asset, SymbolConfig};
+
+/// Resolve a venue asset to a Nautilus currency, registering venue-specific
+/// assets (such as SPYI) that are not part of Nautilus' built-in currency map.
+pub fn venue_currency(asset: &Asset) -> Result<Currency> {
+    if let Some(currency) = Currency::try_from_str(&asset.code) {
+        return Ok(currency);
+    }
+    let precision = u8::try_from(asset.decimals).context("asset precision exceeds u8")?;
+    let currency_type = match asset.class.to_ascii_lowercase().as_str() {
+        "fiat" => CurrencyType::Fiat,
+        "commodity" => CurrencyType::CommodityBacked,
+        _ => CurrencyType::Crypto,
+    };
+    let currency = Currency::new_checked(
+        asset.code.as_str(),
+        precision,
+        0,
+        asset.code.as_str(),
+        currency_type,
+    )
+    .map_err(|error| anyhow::anyhow!("invalid currency {}: {error}", asset.code))?;
+    if let Err(error) = Currency::register(currency, false) {
+        log::warn!("failed to register currency {}: {error}", asset.code);
+    }
+    Ok(Currency::try_from_str(&asset.code).unwrap_or(currency))
+}
 
 /// Initial and maintenance margin for the demo perpetual (10x / 20x).
 fn perp_margin_init() -> Decimal {
@@ -35,8 +62,8 @@ pub fn instrument_from_config(
     );
 
     let size_precision = decimal_places(&config.base_lot);
-    let base_currency = Currency::from(config.base_asset.code.as_str());
-    let quote_currency = Currency::from(config.quote_asset.code.as_str());
+    let base_currency = venue_currency(&config.base_asset)?;
+    let quote_currency = venue_currency(&config.quote_asset)?;
 
     if is_perpetual(product) {
         let symbol = format!("{}{}-PERP", config.base_asset.code, config.quote_asset.code);
@@ -156,6 +183,26 @@ mod tests {
         assert_eq!(instrument.size_precision(), 2);
         assert_eq!(instrument.price_increment().to_string(), "0.00001");
         assert_eq!(instrument.size_increment().to_string(), "0.01");
+    }
+
+    #[test]
+    fn builds_spyi_spot_instrument_with_unregistered_currency() {
+        let mut config = spot_config();
+        config.base_asset = Asset {
+            code: "SPYI".into(),
+            class: "etf".into(),
+            decimals: 2,
+        };
+        config.price_decimals = 2;
+        config.price_tick = "0.01".into();
+        config.base_lot = "1".into();
+        let instrument =
+            instrument_from_config(&config, "spyiusd", "spot", UnixNanos::from(1)).unwrap();
+        assert_eq!(instrument.id().to_string(), "SPYIUSD.MATCHENGINE");
+        assert_eq!(instrument.price_precision(), 2);
+        assert_eq!(instrument.size_precision(), 0);
+        assert_eq!(instrument.price_increment().to_string(), "0.01");
+        assert_eq!(instrument.size_increment().to_string(), "1");
     }
 
     #[test]

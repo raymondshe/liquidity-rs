@@ -59,10 +59,22 @@ pub struct TradeEvent {
     pub buyer_is_maker: bool,
 }
 
+/// Streams every market-data socket needs for a target. The mark stream is
+/// silent for symbols without a configured mark source (for example GBP/USD
+/// spot), but is the live reference for perpetuals, delivery futures and
+/// mark-enabled spot symbols such as SPYI/USD.
+pub fn subscription_params(target: &str) -> Vec<String> {
+    vec![
+        format!("{target}@bookTicker"),
+        format!("{target}@depth@100ms"),
+        format!("{target}@trade"),
+        format!("{target}@markPrice@1s"),
+    ]
+}
+
 pub async fn run_market_data_stream(
     ws_url: String,
     target: String,
-    include_mark_price: bool,
     sender: mpsc::Sender<MarketDataEvent>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -74,14 +86,7 @@ pub async fn run_market_data_stream(
         match connect_async(&ws_url).await {
             Ok((mut socket, _)) => {
                 info!(url = %ws_url, "market-data WebSocket connected");
-                let mut params = vec![
-                    format!("{target}@bookTicker"),
-                    format!("{target}@depth@100ms"),
-                    format!("{target}@trade"),
-                ];
-                if include_mark_price {
-                    params.push(format!("{target}@markPrice@1s"));
-                }
+                let params = subscription_params(&target);
                 let subscriptions = serde_json::json!({
                     "method": "SUBSCRIBE",
                     "params": params,
@@ -228,6 +233,20 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn subscriptions_include_the_mark_stream_for_every_target() {
+        let params = subscription_params("spyiusd");
+        assert_eq!(
+            params,
+            vec![
+                "spyiusd@bookTicker".to_string(),
+                "spyiusd@depth@100ms".to_string(),
+                "spyiusd@trade".to_string(),
+                "spyiusd@markPrice@1s".to_string(),
+            ]
+        );
     }
 
     #[test]

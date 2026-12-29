@@ -32,11 +32,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::{
-    MATCHENGINE_VENUE,
-    config::DemoClientConfig,
-    instrument::{instrument_from_config, is_perpetual},
-};
+use super::{MATCHENGINE_VENUE, config::DemoClientConfig, instrument::instrument_from_config};
 use crate::{
     reference::ReferencePrice,
     venue::{
@@ -175,7 +171,6 @@ impl DataClient for DemoDataClient {
             &state.product,
             self.clock.borrow().timestamp_ns(),
         )?;
-        let perpetual = is_perpetual(&state.product);
         let reference_price = self.config.reference_price.clone();
         let sender = self.sender.clone().unwrap_or_else(get_data_event_sender);
         let instrument_id = instrument.id();
@@ -194,7 +189,6 @@ impl DataClient for DemoDataClient {
         let stream = tokio::spawn(run_market_data_stream(
             self.config.venue.ws_url.clone(),
             self.config.venue.target.clone(),
-            perpetual,
             event_tx,
             shutdown_rx,
         ));

@@ -128,9 +128,12 @@ async fn main() -> Result<()> {
     strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
     strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
     strategy_config.order_rotate_events = config.market_maker.order_rotate_events;
+    // Mark-enabled markets (perps and external-reference spot symbols such
+    // as SPYI/USD) follow the venue mark stream; silent streams leave the
+    // reference empty so spot makers keep using their local/book fallback.
+    strategy_config.reference_price = Some(reference_price.clone());
     if perpetual {
         strategy_config.base.strategy_id = Some(StrategyId::from("PERP_MM-001"));
-        strategy_config.reference_price = Some(reference_price.clone());
         let venue_position = Arc::new(Mutex::new(
             state
                 .perp

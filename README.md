@@ -2,7 +2,7 @@
 
 Rust-native liquidity provider for the local `matchengine-raft` exchange. It runs four market-making products:
 
-- **GBP/USD spot** — NautilusTrader 0.69.0 `LiveNode`
+- **GBP/USD and SPYI/USD spot** — NautilusTrader 0.69.0 `LiveNode`
 - **BTC/USDT perpetual** — NautilusTrader 0.69.0 `LiveNode`, mark-price driven
 - **QQQ options** — standalone Tokio engine over the native options API
 - **BTC/ETH delivery futures** — standalone Tokio engine quoting inverse coin-margined quarterly contracts
@@ -20,6 +20,7 @@ Spot and perpetual market makers share the NautilusTrader LiveNode runtime, whil
 | Binary | Product | Execution |
 |---|---|---|
 | `liquidity-rs` | GBP/USD spot | Nautilus adapter, ledger intent polling, event feed |
+| `liquidity-rs` | SPYI/USD spot | Same spot stack on target `spyiusd`, user `1000` |
 | `liquidity-rs` | BTC/USDT perpetual | Nautilus adapter, mark-price reference, margin account |
 | `options_mm` | QQQ options | Native `/options/v1` chain and order APIs |
 | `delivery_mm` | BTC/ETH delivery futures | Shared `/api/v1` order APIs over the delivery ledger |
@@ -31,7 +32,7 @@ All four can run at the same time; they use separate logs and processes.
 - Custom out-of-tree Nautilus data and execution factories; no Python or PyO3.
 - Instrument bootstrap: spot/perpetual compose `/api/v1/backends`, `/api/v3/exchangeInfo` or `/fapi/v1/exchangeInfo`, `/api/v1/book`, owner-scoped open orders and `/api/v1/perp/account`; options discover contracts through `/eapi/v1/exchangeInfo` and `/options/v1/chain`.
 - Spot builds a `CurrencyPair`, perpetual builds a `CryptoPerpetual`; options are discovered per contract.
-- Spot/perpetual reconnecting Binance-style `/md/ws` market data with depth-sequence validation, quote ticks, trade ticks, and the perpetual `@markPrice@1s` stream.
+- Spot/perpetual reconnecting Binance-style `/md/ws` market data with depth-sequence validation, quote ticks, trade ticks, and `@markPrice@1s` (perpetuals plus mark-enabled spot symbols such as SPYI/USD).
 - Private WebSocket order/fill/asset updates for spot/perp and delivery, options `SNAPSHOT`/`OVERVIEW_PATCH` account+position+order updates, delivery public mark/book streams, automatic reconnect with cursor/sequence replay and exponential backoff, and REST fallback/reconciliation whenever a stream degrades.
 - Perpetual fair value follows the venue mark (15-second staleness bound); both sides are margined from quote collateral, so asks do not require base inventory.
 - Spot and perpetual multi-level post-only ladder (5 levels per side by default), with size growth, uneven level spacing, and a bounded random walk over sizes and gaps.
@@ -104,6 +105,14 @@ cargo run --bin liquidity-rs
 Defaults are deliberately small: `1 GBP` per order and `100 GBP` maximum net position. The bot quotes a multi-level post-only ladder around the last trade or the current book mid; `scripts/supervise-bots.sh` sets `MM_FALLBACK_FAIR_PRICE=1.3` for the empty-book quickstart GBP/USD target.
 
 Stop with `Ctrl-C`; the node cancels strategy orders but does not flatten inventory.
+
+### SPYI/USD spot
+
+SPYI/USD (`DEMO_TARGET=spyiusd`, account `1000`) runs the same spot stack on the quickstart's
+`quick-spyi-index` mark source. When the venue advertises `spyiusd@markPrice@1s`, the maker
+follows that live mark as fair value; `MM_FALLBACK_FAIR_PRICE` (`MM_SPYI_FAIR_PRICE`, 51.06 in
+the supervisor) only covers startup and periods when the mark is absent or unhealthy. GBP/USD
+has no mark source, so its existing last-trade/book-mid fallback is unchanged.
 
 ## BTC/USDT perpetual
 
@@ -222,7 +231,7 @@ RUST_LOG=info \
 cargo run --bin trade_sim
 ```
 
-It uses public/BFF HTTP endpoints only: `/api/v1/backends`, `/api/v1/book`, `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`, `/delivery/v1/contracts`, `/options/v1/contract` and `/api/v1/perp/account` for metadata/books, `/api/v3/openOrders` and `/fapi/v1/openOrders` for open orders, `/api/v1/orders`, `/api/v1/orders/{intent_id}`, `/api/v1/orders/cancel` and `/api/v1/orders/amend` for spot/perp/delivery, `/options/v1/orders` for options, and `/api/v1/wallet/transfer` for optional options/delivery collateral top-up. The taker defaults to dedicated account `9002`; when that account's options collateral is low it deposits from the same account's spot quote balance, and when delivery collateral is low it deposits the base coin from spot. Empty books are reported as skipped cycles and retried on the next tick. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; startup and a periodic sweep cancel only stale resting orders whose `clientOrderId` starts with `trade-sim-` on that account, so manual orders sharing the account can never be cancelled. Empty/unrecognized client ids are left untouched. On a shared host the maker and simulator serialize venue writes per target through a lock file (`liquidity-rs-<target>.venue.lock` in the system temp directory), which prevents a fill from racing an in-flight amend in the local ledger for spot, perp and delivery. Consecutive maker writes leave a short handoff gap on the lease so the simulator is not starved behind a burst of queued amends. Run the spot maker, perp maker, delivery maker, options maker and trade simulator under `scripts/supervise-bots.sh` to restart crashed children automatically and rotate oversized logs on restart. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
+It uses public/BFF HTTP endpoints only: `/api/v1/backends`, `/api/v1/book`, `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`, `/delivery/v1/contracts`, `/options/v1/contract` and `/api/v1/perp/account` for metadata/books, `/api/v3/openOrders` and `/fapi/v1/openOrders` for open orders, `/api/v1/orders`, `/api/v1/orders/{intent_id}`, `/api/v1/orders/cancel` and `/api/v1/orders/amend` for spot/perp/delivery, `/options/v1/orders` for options, and `/api/v1/wallet/transfer` for optional options/delivery collateral top-up. The taker defaults to dedicated account `9002`; when that account's options collateral is low it deposits from the same account's spot quote balance, and when delivery collateral is low it deposits the base coin from spot. Empty books are reported as skipped cycles and retried on the next tick. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; startup and a periodic sweep cancel only stale resting orders whose `clientOrderId` starts with `trade-sim-` on that account, so manual orders sharing the account can never be cancelled. Empty/unrecognized client ids are left untouched. On a shared host the maker and simulator serialize venue writes per target through a lock file (`liquidity-rs-<target>.venue.lock` in the system temp directory), which prevents a fill from racing an in-flight amend in the local ledger for spot, perp and delivery. Consecutive maker writes leave a short handoff gap on the lease so the simulator is not starved behind a burst of queued amends. Run both spot makers (GBP/USD on `9001`, SPYI/USD on `1000`), the perp maker, delivery maker, options maker and trade simulators (including the SPYI spot simulator on `1000`) under `scripts/supervise-bots.sh` to restart crashed children automatically and rotate oversized logs on restart. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
 
 ## Configuration
 
@@ -381,10 +390,12 @@ Logs default to suppressing the high-volume per-event INFO streams from Nautilus
 | Process | Log |
 |---|---|
 | Spot | `liquidity-rs.log` |
+| SPYI/USD spot | `liquidity-rs-spyi.log` |
 | Perpetual | `liquidity-rs-perp.log` |
 | Options | `options-mm.log` |
 | Delivery | `delivery-mm.log` |
 | Trade simulator | `trade-sim.log` |
+| SPYI trade simulator | `trade-sim-spyi.log` |
 
 Check running processes:
 
@@ -440,7 +451,7 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 - `src/adapter/` — Nautilus factories, instrument mapping, live data/execution clients, startup/orphan sweeps.
 - `src/venue/` — exact-decimal demo DTOs, REST client, public/private WebSocket clients, local book synchronization.
 - `src/quoting.rs` — deterministic spot/perp ladder construction, caps, and unit tests.
-- `src/reference.rs` — shared mark price for perpetual fair value, with a 15s staleness bound.
+- `src/reference.rs` — shared mark price for mark-enabled markets (perpetuals and SPYI/USD spot), with a 15s staleness bound.
 - `src/strategy.rs` — Nautilus spot/perp strategy and order-lifecycle handling.
 - `src/options/` — QQQ options chain discovery, mark-driven quoting, margin budget, native options order API.
 - `src/bin/options_mm.rs` — options engine entry point.

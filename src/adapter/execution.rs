@@ -36,7 +36,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::{MATCHENGINE_VENUE, config::DemoClientConfig};
+use super::{MATCHENGINE_VENUE, config::DemoClientConfig, instrument::venue_currency};
 use crate::{
     venue::{
         http::{DemoHttpClient, VenueError},
@@ -794,13 +794,11 @@ impl ExecutionClient for DemoExecutionClient {
 
         let venue_state = self.http.state(1).await?;
         {
+            let base_currency = venue_currency(&venue_state.symbol.config.base_asset)?;
+            let quote_currency = venue_currency(&venue_state.symbol.config.quote_asset)?;
             let mut state = self.state.lock().expect("execution state poisoned");
-            state.base_currency = Some(Currency::from(
-                venue_state.symbol.config.base_asset.code.as_str(),
-            ));
-            state.quote_currency = Some(Currency::from(
-                venue_state.symbol.config.quote_asset.code.as_str(),
-            ));
+            state.base_currency = Some(base_currency);
+            state.quote_currency = Some(quote_currency);
         }
 
         let events = self.http.events(None, 1).await?;
@@ -2718,7 +2716,8 @@ fn account_balances(assets: &AssetsResponse) -> Result<Vec<AccountBalance>> {
         .balances
         .iter()
         .map(|balance| {
-            let currency = Currency::from(balance.asset.as_str());
+            let currency = Currency::try_from_str(balance.asset.as_str())
+                .unwrap_or_else(|| Currency::get_or_create_crypto(balance.asset.as_str()));
             let free: Decimal = balance.free.parse()?;
             let locked: Decimal = balance.locked.parse()?;
             Ok(AccountBalance::from_total_and_free(
@@ -2800,6 +2799,23 @@ mod tests {
         assert_eq!(balances[0].total.as_decimal(), dec!(100));
         assert_eq!(balances[0].locked.as_decimal(), dec!(9.75));
         assert_eq!(balances[0].free.as_decimal(), dec!(90.25));
+    }
+
+    #[test]
+    fn account_balances_accept_venue_specific_assets() {
+        let balances = account_balances(&AssetsResponse {
+            enforced: true,
+            ledger: true,
+            balances: vec![Balance {
+                asset: "SPYI".into(),
+                free: "100".into(),
+                locked: "0".into(),
+            }],
+        })
+        .unwrap();
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].total.as_decimal(), dec!(100));
+        assert_eq!(balances[0].currency.code.to_string(), "SPYI");
     }
 
     #[test]

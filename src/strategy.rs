@@ -46,8 +46,9 @@ pub struct SpotMarketMakerConfig {
     pub depth_size_jitter: Decimal,
     /// How often depth sizes are regenerated.
     pub depth_refresh_ms: u64,
-    /// Mark-price reference for perpetual markets. When present it replaces
-    /// the local book mid as fair value.
+    /// Mark-price reference for mark-enabled markets (perps and spot symbols
+    /// with an external mark source). When a fresh value is present it
+    /// replaces the local book mid as fair value.
     pub reference_price: Option<ReferencePrice>,
     /// Latest venue-reported signed position for perpetual markets. The local
     /// Nautilus portfolio can drift from the ledger after venue restarts or

@@ -874,7 +874,6 @@ impl DeliveryMarketMaker {
             tasks.push(tokio::spawn(run_market_data_stream(
                 market_ws,
                 target.clone(),
-                true,
                 market_tx,
                 shutdown_rx.clone(),
             )));

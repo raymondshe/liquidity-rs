@@ -103,6 +103,19 @@ supervise spot-mm liquidity-rs.log \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
+# SPYI follows the venue `<target>@markPrice@1s` stream (quick-spyi-index);
+# MM_SPYI_FAIR_PRICE is only the startup/offline fallback.
+supervise spyi-mm liquidity-rs-spyi.log \
+  env DEMO_TARGET=spyiusd DEMO_USER_ID=1000 MM_TRADING_ENABLED=true \
+  MM_FALLBACK_FAIR_PRICE="${MM_SPYI_FAIR_PRICE:-51.06}" \
+  MM_ORDER_SIZE=10 MM_MAX_POSITION=1000 MM_HALF_SPREAD=0.01 \
+  MM_INVENTORY_SKEW=0.0001 MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=4 \
+  MM_DEPTH_SIZE_GROWTH=1.35 MM_DEPTH_SIZE_JITTER=0.15 \
+  MM_DEPTH_REFRESH_MS=4000 MM_REQUOTE_INTERVAL_MS=500 \
+  LIQUIDITY_LOG_LEVEL=info \
+  ./target/debug/liquidity-rs &
+PIDS+=("$!")
+
 supervise perp-mm liquidity-rs-perp.log \
   env DEMO_USER_ID=9001 DEMO_TARGET=btcusdt-perp MM_TRADING_ENABLED=true \
   MM_ORDER_SIZE=0.001 MM_MAX_POSITION=0.05 MM_HALF_SPREAD=10 \
@@ -129,6 +142,13 @@ supervise trade-sim trade-sim.log \
   SIM_OPTIONS_EXPIRY_CUTOFF_SECS=300 \
   SIM_DELIVERY_SIZE=1 SIM_DELIVERY_LEVERAGE=5 \
   SIM_DELIVERY_FUND_AMOUNT=0.1 SIM_DELIVERY_MIN_COLLATERAL=0.05 \
+  SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
+  ./target/debug/trade_sim &
+PIDS+=("$!")
+
+supervise trade-sim-spyi trade-sim-spyi.log \
+  env SIM_REST_URL=http://127.0.0.1:8080 SIM_USER_ID=1000 SIM_ASSETS=spot \
+  SIM_TRADING_ENABLED=true SIM_SPOT_TARGET=spyiusd SIM_SPOT_SIZE=1 \
   SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
   ./target/debug/trade_sim &
 PIDS+=("$!")
