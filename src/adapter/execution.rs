@@ -42,7 +42,8 @@ use crate::{
         http::{DemoHttpClient, VenueError},
         model::{
             AssetsResponse, DeskOrder, EventId, EventsResponse, MatchEvent, NewLimitOrder,
-            OrderIntentResponse, StateResponse,
+            OpenOrderRow, OrderIntentResponse, StateResponse, WriteResponse,
+            is_maker_owned_client_id, is_pending_cancel_order_status, is_terminal_order_status,
         },
         private_ws::{
             DeskPrivateEvent, SharedEventCursor, StreamHealth, run_desk_private_stream,
@@ -61,6 +62,8 @@ const EVENT_RECONCILE_MS: u64 = 1_000;
 const ACCOUNT_RECONCILE_MS: u64 = 10_000;
 const DISCONNECTED_ACCOUNT_RECONCILE_MS: u64 = 1_000;
 const ORPHAN_SWEEP_MS: u64 = 30_000;
+const AMBIGUOUS_SUBMIT_RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
+const AMBIGUOUS_SUBMIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 type SharedState = Arc<Mutex<ExecutionState>>;
 
@@ -302,6 +305,7 @@ impl DemoExecutionClient {
         emitter: ExecutionEventEmitter,
         state: SharedState,
         context: OrderContext,
+        derivative: bool,
         write_lock: Option<PathBuf>,
         write_queue: Arc<AsyncMutex<()>>,
     ) -> Result<()> {
@@ -329,77 +333,16 @@ impl DemoExecutionClient {
             maker_fee_rate: "0".to_string(),
             taker_fee_rate: "0".to_string(),
         };
-
-        let response = match http.place_limit(request).await {
-            Ok(response) => response,
-            Err(VenueError::Api {
-                status, message, ..
-            }) if status.is_client_error() || is_risk_halt(&message) => {
-                Self::reject_submit(&state, &emitter, client_order_id, &message);
-                return Ok(());
-            }
-            Err(error) => {
-                let reason = format!("submit outcome unresolved: {error}");
-                log::warn!("ambiguous submit outcome for {client_order_id}: {error}; retrying");
-                Self::reject_submit(&state, &emitter, client_order_id, &reason);
-                return Ok(());
-            }
-        };
-
-        if let Some(reason) = response.rejection_reason()
-            && !response.is_pending()
-        {
-            Self::reject_submit(&state, &emitter, client_order_id, &reason);
-            return Ok(());
-        }
-
-        let intent = match response.intent_id.as_deref() {
-            Some(intent_id) => {
-                if let Some(context) = state
-                    .lock()
-                    .expect("execution state poisoned")
-                    .orders
-                    .get_mut(&client_order_id)
-                {
-                    context.intent_id = Some(intent_id.to_string());
-                }
-                match wait_for_intent(&http, intent_id, IntentOperation::Submit, None).await {
-                    Ok(intent) => Some(intent),
-                    Err(error) => {
-                        let reason = format!("submit intent {intent_id} unresolved: {error}");
-                        log::warn!("unable to poll submit intent {intent_id}: {error}; retrying");
-                        Self::reject_submit(&state, &emitter, client_order_id, &reason);
-                        return Ok(());
-                    }
-                }
-            }
-            None => None,
-        };
-
-        if let Some(intent) = &intent
-            && (matches!(intent.state.as_str(), "rejected" | "failed" | "error")
-                || matches!(
-                    intent.submit.as_deref(),
-                    Some("rejected" | "failed" | "error")
-                ))
-        {
-            Self::reject_submit(&state, &emitter, client_order_id, &intent.state);
-            return Ok(());
-        }
-
-        let sequence = intent
-            .and_then(|intent| intent.engine_sequence)
-            .or(response.sequence);
-        if let Some(sequence) = sequence {
-            Self::accept_order(&state, &emitter, client_order_id, sequence);
-        } else {
-            Self::reject_submit(
-                &state,
-                &emitter,
-                client_order_id,
-                "submit intent unresolved without an engine sequence",
-            );
-        }
+        let outcome = place_limit_with_reconcile(&http, request, derivative).await;
+        apply_submit_outcome(
+            &http,
+            &emitter,
+            &state,
+            client_order_id,
+            outcome,
+            derivative,
+        )
+        .await;
         Ok(())
     }
 
@@ -408,6 +351,7 @@ impl DemoExecutionClient {
         emitter: ExecutionEventEmitter,
         state: SharedState,
         contexts: Vec<OrderContext>,
+        derivative: bool,
         write_lock: Option<PathBuf>,
         write_queue: Arc<AsyncMutex<()>>,
     ) -> Result<()> {
@@ -452,7 +396,7 @@ impl DemoExecutionClient {
             });
         }
 
-        let response = match http.place_batch(requests).await {
+        let response = match http.place_batch(requests.clone()).await {
             Ok(response) => response,
             Err(VenueError::Api {
                 status, message, ..
@@ -461,14 +405,66 @@ impl DemoExecutionClient {
                 return Ok(());
             }
             Err(error) => {
-                let reason = format!("batch submit outcome unresolved: {error}");
-                log::warn!("ambiguous batch submit outcome: {error}; retrying");
-                reject_all(&reason);
+                log::warn!(
+                    "ambiguous batch submit outcome: {error}; reconciling each order by client id"
+                );
+                let mut futures = Vec::with_capacity(contexts.len());
+                for (client_order_id, request) in contexts
+                    .iter()
+                    .map(|context| context.client_order_id)
+                    .zip(requests)
+                {
+                    let http = &http;
+                    let emitter = &emitter;
+                    let state = &state;
+                    futures.push(async move {
+                        let outcome = place_limit_with_reconcile(http, request, derivative).await;
+                        apply_submit_outcome(
+                            http,
+                            emitter,
+                            state,
+                            client_order_id,
+                            outcome,
+                            derivative,
+                        )
+                        .await;
+                    });
+                }
+                join_all(futures).await;
                 return Ok(());
             }
         };
         if response.results.len() != contexts.len() {
-            reject_all("batch submit response count mismatch");
+            log::warn!(
+                "batch submit response count mismatch: expected {}, got {}; reconciling",
+                contexts.len(),
+                response.results.len()
+            );
+            let mut futures = Vec::with_capacity(contexts.len());
+            for (client_order_id, request) in contexts
+                .iter()
+                .map(|context| context.client_order_id)
+                .zip(requests)
+            {
+                let http = &http;
+                let emitter = &emitter;
+                let state = &state;
+                futures.push(async move {
+                    let outcome =
+                        reconcile_order_or_resubmit(http, &request, client_order_id, derivative)
+                            .await;
+                    apply_submit_outcome(
+                        http,
+                        emitter,
+                        state,
+                        client_order_id,
+                        outcome,
+                        derivative,
+                    )
+                    .await;
+                });
+            }
+            join_all(futures).await;
             return Ok(());
         }
 
@@ -494,55 +490,42 @@ impl DemoExecutionClient {
                 }
                 pending.push((client_order_id, intent_id));
             } else {
-                Self::reject_submit(
-                    &state,
-                    &emitter,
-                    client_order_id,
-                    "batch submit unresolved without an intent or engine sequence",
-                );
+                match lookup_order_outcome(&http, client_order_id, derivative).await {
+                    Some(outcome) => {
+                        apply_submit_outcome(
+                            &http,
+                            &emitter,
+                            &state,
+                            client_order_id,
+                            outcome,
+                            derivative,
+                        )
+                        .await;
+                    }
+                    None => log::error!(
+                        "batch submit for {client_order_id} returned neither an intent nor an engine sequence; leaving order pending"
+                    ),
+                }
             }
         }
 
         let waits = pending.into_iter().map(|(client_order_id, intent_id)| {
             let http = &http;
+            let emitter = &emitter;
+            let state = &state;
             async move {
-                let result = wait_for_intent(http, &intent_id, IntentOperation::Submit, None).await;
-                (client_order_id, intent_id, result)
+                finish_pending_intent(
+                    http,
+                    emitter,
+                    state,
+                    client_order_id,
+                    &intent_id,
+                    derivative,
+                )
+                .await;
             }
         });
-        for (client_order_id, intent_id, result) in join_all(waits).await {
-            match result {
-                Ok(intent)
-                    if matches!(
-                        intent.state.as_str(),
-                        "rejected" | "failed" | "error" | "unknown"
-                    ) || matches!(
-                        intent.submit.as_deref(),
-                        Some("rejected" | "failed" | "error")
-                    ) =>
-                {
-                    let reason = intent.submit.unwrap_or(intent.state);
-                    Self::reject_submit(&state, &emitter, client_order_id, &reason);
-                }
-                Ok(intent) => {
-                    if let Some(sequence) = intent.engine_sequence {
-                        Self::accept_order(&state, &emitter, client_order_id, sequence);
-                    } else {
-                        Self::reject_submit(
-                            &state,
-                            &emitter,
-                            client_order_id,
-                            "submit intent completed without an engine sequence",
-                        );
-                    }
-                }
-                Err(error) => {
-                    let reason = format!("submit intent {intent_id} unresolved: {error}");
-                    log::warn!("unable to poll batch submit intent {intent_id}: {error}");
-                    Self::reject_submit(&state, &emitter, client_order_id, &reason);
-                }
-            }
-        }
+        join_all(waits).await;
         Ok(())
     }
 
@@ -901,6 +884,7 @@ impl ExecutionClient for DemoExecutionClient {
                 self.emitter.clone(),
                 Arc::clone(&self.state),
                 context,
+                self.config.perpetual,
                 write_lock,
                 write_queue,
             ),
@@ -973,6 +957,7 @@ impl ExecutionClient for DemoExecutionClient {
                 self.emitter.clone(),
                 Arc::clone(&self.state),
                 contexts,
+                self.config.perpetual,
                 write_lock,
                 write_queue,
             ),
@@ -1526,6 +1511,7 @@ impl ExecutionClient for DemoExecutionClient {
                 self.emitter.clone(),
                 Arc::clone(&self.state),
                 cmd,
+                self.config.perpetual,
             ),
         );
         Ok(())
@@ -1543,6 +1529,7 @@ impl ExecutionClient for DemoExecutionClient {
             cmd.client_order_id,
             cmd.venue_order_id,
             cmd.ts_init,
+            self.config.perpetual,
         )
         .await
     }
@@ -1571,6 +1558,7 @@ async fn query_order_task(
     emitter: ExecutionEventEmitter,
     state: SharedState,
     cmd: QueryOrder,
+    derivative: bool,
 ) -> Result<()> {
     if let Some(report) = build_order_status_report(
         http,
@@ -1580,6 +1568,7 @@ async fn query_order_task(
         Some(cmd.client_order_id),
         cmd.venue_order_id,
         cmd.ts_init,
+        derivative,
     )
     .await?
     {
@@ -1588,6 +1577,7 @@ async fn query_order_task(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_order_status_report(
     http: DemoHttpClient,
     state: SharedState,
@@ -1596,79 +1586,9 @@ async fn build_order_status_report(
     client_order_id: Option<ClientOrderId>,
     venue_order_id: Option<VenueOrderId>,
     ts_init: UnixNanos,
+    derivative: bool,
 ) -> Result<Option<OrderStatusReport>> {
     let Some(instrument_id) = instrument_id else {
-        return Ok(None);
-    };
-    let sequence = venue_order_id
-        .map(|id| id.as_str().parse::<u64>())
-        .transpose()?
-        .or_else(|| {
-            client_order_id.and_then(|client_order_id| {
-                state
-                    .lock()
-                    .expect("execution state poisoned")
-                    .orders
-                    .get(&client_order_id)
-                    .and_then(|context| context.venue_order_id)
-                    .and_then(|venue_order_id| venue_order_id.as_str().parse::<u64>().ok())
-            })
-        });
-    let Some(sequence) = sequence else {
-        return Ok(None);
-    };
-    let now = Instant::now();
-    let (cached, backoff_until) = {
-        let state = state.lock().expect("execution state poisoned");
-        (
-            state
-                .state_cache
-                .as_ref()
-                .filter(|(at, _)| now.duration_since(*at) < Duration::from_millis(500))
-                .map(|(_, snapshot)| snapshot.clone()),
-            state.query_order_backoff_until,
-        )
-    };
-    if cached.is_none() && backoff_until.is_some_and(|until| now < until) {
-        return Ok(None);
-    }
-    let state_snapshot = if let Some(snapshot) = cached {
-        snapshot
-    } else {
-        match http.state(200).await {
-            Ok(snapshot) => {
-                let mut state = state.lock().expect("execution state poisoned");
-                state.state_cache = Some((Instant::now(), snapshot.clone()));
-                state.query_order_failures = 0;
-                state.query_order_backoff_until = None;
-                snapshot
-            }
-            Err(error) => {
-                let mut state = state.lock().expect("execution state poisoned");
-                state.query_order_failures = state.query_order_failures.saturating_add(1);
-                let delay = Duration::from_secs(1)
-                    .saturating_mul(1u32 << state.query_order_failures.min(5))
-                    .min(Duration::from_secs(30));
-                state.query_order_backoff_until = Some(Instant::now() + delay);
-                if state.query_order_failures == 1 || state.query_order_failures.is_multiple_of(20)
-                {
-                    log::warn!(
-                        "query_order state unavailable ({} consecutive): {error}",
-                        state.query_order_failures
-                    );
-                } else {
-                    log::debug!("query_order state unavailable: {error}");
-                }
-                return Ok(None);
-            }
-        }
-    };
-    let Some(desk_order) = state_snapshot
-        .orders
-        .items
-        .iter()
-        .find(|item| item.order.sequence == sequence)
-    else {
         return Ok(None);
     };
     let context = client_order_id.and_then(|client_order_id| {
@@ -1679,14 +1599,98 @@ async fn build_order_status_report(
             .get(&client_order_id)
             .cloned()
     });
-    Ok(Some(order_report_from_desk(
-        account_id,
-        instrument_id,
-        client_order_id,
-        desk_order,
-        context.as_ref(),
-        ts_init,
-    )?))
+    let sequence = venue_order_id
+        .map(|id| id.as_str().parse::<u64>())
+        .transpose()?
+        .or_else(|| {
+            context
+                .as_ref()
+                .and_then(|context| context.venue_order_id)
+                .and_then(|venue_order_id| venue_order_id.as_str().parse::<u64>().ok())
+        });
+    if let Some(sequence) = sequence {
+        let now = Instant::now();
+        let (cached, backoff_until) = {
+            let state = state.lock().expect("execution state poisoned");
+            (
+                state
+                    .state_cache
+                    .as_ref()
+                    .filter(|(at, _)| now.duration_since(*at) < Duration::from_millis(500))
+                    .map(|(_, snapshot)| snapshot.clone()),
+                state.query_order_backoff_until,
+            )
+        };
+        let state_snapshot = if let Some(snapshot) = cached {
+            Some(snapshot)
+        } else if backoff_until.is_some_and(|until| now < until) {
+            None
+        } else {
+            match http.state(200).await {
+                Ok(snapshot) => {
+                    let mut state = state.lock().expect("execution state poisoned");
+                    state.state_cache = Some((Instant::now(), snapshot.clone()));
+                    state.query_order_failures = 0;
+                    state.query_order_backoff_until = None;
+                    Some(snapshot)
+                }
+                Err(error) => {
+                    let mut state = state.lock().expect("execution state poisoned");
+                    state.query_order_failures = state.query_order_failures.saturating_add(1);
+                    let delay = Duration::from_secs(1)
+                        .saturating_mul(1u32 << state.query_order_failures.min(5))
+                        .min(Duration::from_secs(30));
+                    state.query_order_backoff_until = Some(Instant::now() + delay);
+                    if state.query_order_failures == 1
+                        || state.query_order_failures.is_multiple_of(20)
+                    {
+                        log::warn!(
+                            "query_order state unavailable ({} consecutive): {error}",
+                            state.query_order_failures
+                        );
+                    } else {
+                        log::debug!("query_order state unavailable: {error}");
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(desk_order) = state_snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .orders
+                .items
+                .iter()
+                .find(|item| item.order.sequence == sequence)
+        }) {
+            return Ok(Some(order_report_from_desk(
+                account_id,
+                instrument_id,
+                client_order_id,
+                desk_order,
+                context.as_ref(),
+                ts_init,
+            )?));
+        }
+    }
+    // Open-order snapshots sweep out terminal rows, and the order may have
+    // closed between queries. The exchange order endpoint still knows the
+    // authoritative order by client id (including terminal status).
+    if let Some(client_order_id) = client_order_id
+        && let Ok(Some(row)) = http
+            .order_by_client_id(client_order_id.as_ref(), derivative)
+            .await
+        && let Some(desk_order) = row.into_desk_order_unfiltered(http.user_id())
+    {
+        return Ok(Some(order_report_from_desk(
+            account_id,
+            instrument_id,
+            Some(client_order_id),
+            &desk_order,
+            context.as_ref(),
+            ts_init,
+        )?));
+    }
+    Ok(None)
 }
 
 fn order_report_from_desk(
@@ -1733,6 +1737,23 @@ fn order_report_from_desk(
         Some("Day") => TimeInForce::Day,
         Some(other) => anyhow::bail!("unsupported time in force {other}"),
     };
+    let status = match desk_order
+        .status
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        Some("FILLED") => OrderStatus::Filled,
+        Some("PARTIALLY_FILLED") => OrderStatus::PartiallyFilled,
+        Some("CANCELED" | "CANCELLED") => OrderStatus::Canceled,
+        Some("EXPIRED") => OrderStatus::Expired,
+        Some("REJECTED") => OrderStatus::Rejected,
+        Some("PENDING_CANCEL" | "PENDING_CANCELED" | "PENDING_CANCELLED") => {
+            OrderStatus::PendingCancel
+        }
+        _ => OrderStatus::Accepted,
+    };
     let mut report = OrderStatusReport::new(
         account_id,
         instrument_id,
@@ -1741,7 +1762,7 @@ fn order_report_from_desk(
         Some(side),
         OrderType::Limit,
         time_in_force,
-        OrderStatus::Accepted,
+        status,
         Quantity::from_decimal_dp(requested_quantity, 16)?,
         Quantity::from_decimal_dp(filled_quantity, 16)?,
         ts_accepted,
@@ -1865,6 +1886,7 @@ fn schedule_orphan_cleanup(http: DemoHttpClient, state: SharedState, side: &str,
                 .orders
                 .items
                 .iter()
+                .filter(|desk_order| is_live_maker_desk_order(desk_order))
                 .map(|desk_order| &desk_order.order)
                 .filter(|order| {
                     order.side == side
@@ -1892,6 +1914,7 @@ fn schedule_orphan_cleanup(http: DemoHttpClient, state: SharedState, side: &str,
                 .orders
                 .items
                 .iter()
+                .filter(|desk_order| is_live_maker_desk_order(desk_order))
                 .map(|desk_order| &desk_order.order)
                 .filter(|order| order.side == side)
                 .filter(|order| !tracked.contains(&order.sequence.to_string()))
@@ -1950,6 +1973,338 @@ fn forget_vanished_order(
         Some(venue_order_id),
         get_atomic_clock_realtime().get_time_ns(),
     );
+}
+
+enum SubmitOutcome {
+    Response(WriteResponse),
+    Order(Box<OpenOrderRow>),
+    Rejected(String),
+    Unresolved(String),
+}
+
+fn explicit_submit_rejection(error: &VenueError) -> Option<String> {
+    match error {
+        VenueError::Api {
+            status, message, ..
+        } if status.is_client_error() || is_risk_halt(message) => Some(message.clone()),
+        _ => None,
+    }
+}
+
+fn is_duplicate_client_key(error: &VenueError) -> bool {
+    match error {
+        VenueError::Api { kind, message, .. } => {
+            kind.as_deref()
+                .is_some_and(|kind| kind.to_ascii_lowercase().contains("duplicate"))
+                || message.to_ascii_lowercase().contains("duplicate client")
+        }
+        _ => false,
+    }
+}
+
+fn submit_outcome_from_row(row: OpenOrderRow) -> SubmitOutcome {
+    let status = row
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|status| !status.is_empty())
+        .map(|status| status.to_ascii_uppercase());
+    if status.as_deref() == Some("REJECTED") {
+        return SubmitOutcome::Rejected("venue rejected order".to_string());
+    }
+    let sequence = row
+        .desk
+        .as_ref()
+        .and_then(|desk| desk.order.as_ref())
+        .map(|order| order.sequence)
+        .filter(|sequence| *sequence > 0)
+        .or_else(|| row.order_id.filter(|sequence| *sequence > 0));
+    match sequence {
+        Some(_) => SubmitOutcome::Order(Box::new(row)),
+        None if status.as_deref().is_some_and(is_terminal_order_status) => {
+            SubmitOutcome::Rejected(format!(
+                "venue order ended in terminal status {}",
+                status.unwrap_or_default()
+            ))
+        }
+        None => SubmitOutcome::Unresolved(format!(
+            "venue order lookup returned no engine sequence (status {})",
+            status.as_deref().unwrap_or("unknown")
+        )),
+    }
+}
+
+async fn lookup_order_outcome(
+    http: &DemoHttpClient,
+    client_order_id: ClientOrderId,
+    derivative: bool,
+) -> Option<SubmitOutcome> {
+    let client_order_id = client_order_id.to_string();
+    match http.order_by_client_id(&client_order_id, derivative).await {
+        Ok(Some(row)) => Some(submit_outcome_from_row(row)),
+        Ok(None) => None,
+        Err(error) => {
+            log::debug!("order lookup for {client_order_id} failed: {error}");
+            None
+        }
+    }
+}
+
+async fn place_limit_with_reconcile(
+    http: &DemoHttpClient,
+    request: NewLimitOrder,
+    derivative: bool,
+) -> SubmitOutcome {
+    let client_order_id = request.client_order_id.clone();
+    match http.place_limit(request.clone()).await {
+        Ok(response) => return SubmitOutcome::Response(response),
+        Err(error) => {
+            if let Some(reason) = explicit_submit_rejection(&error) {
+                return SubmitOutcome::Rejected(reason);
+            }
+            log::warn!(
+                "ambiguous submit outcome for {client_order_id}: {error}; reconciling by client id"
+            );
+        }
+    }
+    reconcile_order_or_resubmit(
+        http,
+        &request,
+        ClientOrderId::from(client_order_id.as_str()),
+        derivative,
+    )
+    .await
+}
+
+async fn reconcile_order_or_resubmit(
+    http: &DemoHttpClient,
+    request: &NewLimitOrder,
+    client_order_id: ClientOrderId,
+    derivative: bool,
+) -> SubmitOutcome {
+    let client_id = client_order_id.to_string();
+    let deadline = Instant::now() + AMBIGUOUS_SUBMIT_RECONCILE_TIMEOUT;
+    let mut last_error = String::new();
+    loop {
+        if let Some(outcome) = lookup_order_outcome(http, client_order_id, derivative).await {
+            return outcome;
+        }
+        if Instant::now() >= deadline {
+            let reason = if last_error.is_empty() {
+                "order not found by client id".to_string()
+            } else {
+                last_error
+            };
+            return SubmitOutcome::Unresolved(reason);
+        }
+        tokio::time::sleep(AMBIGUOUS_SUBMIT_POLL_INTERVAL).await;
+        match http.place_limit(request.clone()).await {
+            Ok(response) => return SubmitOutcome::Response(response),
+            Err(error) => {
+                if let Some(reason) = explicit_submit_rejection(&error) {
+                    if is_duplicate_client_key(&error) {
+                        last_error = error.to_string();
+                        continue;
+                    }
+                    return SubmitOutcome::Rejected(reason);
+                }
+                last_error = error.to_string();
+                log::debug!("retry of submit {client_id} still ambiguous: {error}");
+            }
+        }
+    }
+}
+
+async fn finish_pending_intent(
+    http: &DemoHttpClient,
+    emitter: &ExecutionEventEmitter,
+    state: &SharedState,
+    client_order_id: ClientOrderId,
+    intent_id: &str,
+    derivative: bool,
+) {
+    match wait_for_intent(http, intent_id, IntentOperation::Submit, None).await {
+        Ok(intent) => {
+            apply_intent_outcome(http, emitter, state, client_order_id, intent, derivative).await
+        }
+        Err(error) => {
+            log::warn!(
+                "unable to poll submit intent {intent_id} for {client_order_id}: {error}; reconciling by client id"
+            );
+            if let Some(outcome) = lookup_order_outcome(http, client_order_id, derivative).await {
+                apply_submit_outcome(http, emitter, state, client_order_id, outcome, derivative)
+                    .await;
+            } else {
+                log::error!(
+                    "submit intent {intent_id} for {client_order_id} remained unresolved; leaving order pending instead of rejecting"
+                );
+            }
+        }
+    }
+}
+
+fn apply_lookup_outcome(
+    emitter: &ExecutionEventEmitter,
+    state: &SharedState,
+    client_order_id: ClientOrderId,
+    outcome: SubmitOutcome,
+) {
+    match outcome {
+        SubmitOutcome::Order(row) => {
+            let status_rejected = row
+                .status
+                .as_deref()
+                .is_some_and(|status| status.eq_ignore_ascii_case("REJECTED"));
+            let sequence = row
+                .desk
+                .as_ref()
+                .and_then(|desk| desk.order.as_ref())
+                .map(|order| order.sequence)
+                .filter(|sequence| *sequence > 0)
+                .or_else(|| row.order_id.filter(|sequence| *sequence > 0));
+            if status_rejected {
+                DemoExecutionClient::reject_submit(
+                    state,
+                    emitter,
+                    client_order_id,
+                    "venue rejected order",
+                );
+            } else if let Some(sequence) = sequence {
+                DemoExecutionClient::accept_order(state, emitter, client_order_id, sequence);
+            } else {
+                log::error!(
+                    "venue order lookup for {client_order_id} had no engine sequence; leaving order pending"
+                );
+            }
+        }
+        SubmitOutcome::Rejected(reason) => {
+            DemoExecutionClient::reject_submit(state, emitter, client_order_id, &reason);
+        }
+        SubmitOutcome::Unresolved(reason) => {
+            log::error!(
+                "submit outcome for {client_order_id} remained unresolved ({reason}); leaving order pending instead of rejecting"
+            );
+        }
+        SubmitOutcome::Response(_) => {
+            log::error!(
+                "internal error: lookup outcome for {client_order_id} resolved to a write response"
+            );
+        }
+    }
+}
+
+async fn apply_intent_outcome(
+    http: &DemoHttpClient,
+    emitter: &ExecutionEventEmitter,
+    state: &SharedState,
+    client_order_id: ClientOrderId,
+    intent: OrderIntentResponse,
+    derivative: bool,
+) {
+    if matches!(intent.state.as_str(), "rejected" | "failed" | "error")
+        || matches!(
+            intent.submit.as_deref(),
+            Some("rejected" | "failed" | "error")
+        )
+    {
+        let reason = intent.submit.unwrap_or(intent.state);
+        DemoExecutionClient::reject_submit(state, emitter, client_order_id, &reason);
+        return;
+    }
+    if let Some(sequence) = intent.engine_sequence {
+        DemoExecutionClient::accept_order(state, emitter, client_order_id, sequence);
+        return;
+    }
+    if let Some(outcome) = lookup_order_outcome(http, client_order_id, derivative).await {
+        apply_lookup_outcome(emitter, state, client_order_id, outcome);
+    } else {
+        log::error!(
+            "submit intent for {client_order_id} completed without an engine sequence and no venue order was found; leaving order pending"
+        );
+    }
+}
+
+async fn apply_submit_outcome(
+    http: &DemoHttpClient,
+    emitter: &ExecutionEventEmitter,
+    state: &SharedState,
+    client_order_id: ClientOrderId,
+    outcome: SubmitOutcome,
+    derivative: bool,
+) {
+    let response = match outcome {
+        SubmitOutcome::Response(response) => response,
+        other => {
+            apply_lookup_outcome(emitter, state, client_order_id, other);
+            return;
+        }
+    };
+
+    if let Some(reason) = response.rejection_reason()
+        && !response.is_pending()
+    {
+        DemoExecutionClient::reject_submit(state, emitter, client_order_id, &reason);
+        return;
+    }
+
+    let intent = match response.intent_id.as_deref() {
+        Some(intent_id) => {
+            if let Some(context) = state
+                .lock()
+                .expect("execution state poisoned")
+                .orders
+                .get_mut(&client_order_id)
+            {
+                context.intent_id = Some(intent_id.to_string());
+            }
+            match wait_for_intent(http, intent_id, IntentOperation::Submit, None).await {
+                Ok(intent) => Some(intent),
+                Err(error) => {
+                    log::warn!(
+                        "unable to poll submit intent {intent_id} for {client_order_id}: {error}; reconciling by client id"
+                    );
+                    if let Some(outcome) =
+                        lookup_order_outcome(http, client_order_id, derivative).await
+                    {
+                        apply_lookup_outcome(emitter, state, client_order_id, outcome);
+                    } else {
+                        log::error!(
+                            "submit intent {intent_id} for {client_order_id} remained unresolved; leaving order pending instead of rejecting"
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
+
+    if let Some(intent) = intent {
+        apply_intent_outcome(http, emitter, state, client_order_id, intent, derivative).await;
+        return;
+    }
+
+    if let Some(sequence) = response.sequence {
+        DemoExecutionClient::accept_order(state, emitter, client_order_id, sequence);
+    } else if let Some(outcome) = lookup_order_outcome(http, client_order_id, derivative).await {
+        apply_lookup_outcome(emitter, state, client_order_id, outcome);
+    } else {
+        log::error!(
+            "submit response for {client_order_id} had neither an intent nor an engine sequence; leaving order pending"
+        );
+    }
+}
+
+fn is_live_maker_desk_order(desk_order: &DeskOrder) -> bool {
+    is_maker_owned_client_id(desk_order.client_order_id.as_deref())
+        && !desk_order
+            .status
+            .as_deref()
+            .is_some_and(is_pending_cancel_order_status)
+        && !desk_order
+            .status
+            .as_deref()
+            .is_some_and(crate::venue::model::is_terminal_order_status)
 }
 
 fn is_transient_intent_not_found(error: &VenueError) -> bool {
@@ -2312,7 +2667,7 @@ async fn sweep_untracked_orders(
     let mut cancelled = 0;
     for desk_order in venue_state.orders.items {
         let order = &desk_order.order;
-        if tracked.contains(&order.sequence) {
+        if tracked.contains(&order.sequence) || !is_live_maker_desk_order(&desk_order) {
             continue;
         }
         let Some(timestamp) = order.timestamp else {
@@ -2749,6 +3104,7 @@ fn time_in_force_name(tif: TimeInForce) -> Result<&'static str> {
 mod tests {
     use pretty_assertions::assert_eq;
     use rust_decimal_macros::dec;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
     use crate::venue::model::{Balance, WriteResponse};
@@ -3393,5 +3749,160 @@ mod tests {
                 ordinal: 0
             })
         );
+    }
+    #[test]
+    fn explicit_submit_rejections_are_only_4xx_or_risk_halts() {
+        let api = |status: u16, message: &str| VenueError::Api {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            kind: None,
+            message: message.into(),
+        };
+        assert!(explicit_submit_rejection(&api(400, "insufficient balance")).is_some());
+        assert!(
+            explicit_submit_rejection(&api(400, "perp mark is unhealthy, new risk is halted"))
+                .is_some()
+        );
+        assert!(explicit_submit_rejection(&api(500, "internal error")).is_none());
+        assert!(explicit_submit_rejection(&api(504, "gateway timeout")).is_none());
+        let api_400 = api(400, "duplicate client key");
+        assert!(is_duplicate_client_key(&api_400));
+        assert!(!is_duplicate_client_key(&api(500, "duplicate")));
+    }
+
+    #[test]
+    fn submit_lookup_outcomes_distinguish_rejection_acceptance_and_ambiguity() {
+        let row =
+            |value: serde_json::Value| -> OpenOrderRow { serde_json::from_value(value).unwrap() };
+        let rejected = submit_outcome_from_row(row(serde_json::json!({
+            "orderId": 0,
+            "status": "REJECTED",
+            "side": "SELL",
+            "price": "51.10",
+            "origQty": "10"
+        })));
+        assert!(matches!(rejected, SubmitOutcome::Rejected(_)));
+
+        let accepted = submit_outcome_from_row(row(serde_json::json!({
+            "orderId": 42,
+            "clientOrderId": "O-TEST-1",
+            "status": "NEW",
+            "side": "SELL",
+            "price": "51.10",
+            "origQty": "10"
+        })));
+        assert!(matches!(accepted, SubmitOutcome::Order(_)));
+
+        let ambiguous = submit_outcome_from_row(row(serde_json::json!({
+            "orderId": 0,
+            "status": "PENDING_NEW",
+            "side": "BUY",
+            "price": "51.00",
+            "origQty": "10"
+        })));
+        assert!(matches!(ambiguous, SubmitOutcome::Unresolved(_)));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_submit_reconciles_by_client_id_instead_of_rejecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 16_384];
+                let _ = stream.read(&mut buffer).await.unwrap();
+                let response = if index == 0 {
+                    let body = r#"{"code":-1,"kind":"internal_error","msg":"temporary failure"}"#;
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = r#"{
+                        "symbol":"SPYIUSD",
+                        "orderId":77,
+                        "clientOrderId":"O-TEST-RECONCILE",
+                        "origClientOrderId":"O-TEST-RECONCILE",
+                        "price":"51.06",
+                        "origQty":"10",
+                        "executedQty":"0",
+                        "status":"NEW",
+                        "side":"BUY",
+                        "time":1,
+                        "updateTime":1,
+                        "type":"LIMIT_MAKER"
+                    }"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = DemoHttpClient::new(&format!("http://{addr}"), "spyiusd", 1000).unwrap();
+        let request = NewLimitOrder {
+            side: "Buy".into(),
+            price: "51.06".into(),
+            volume: "10".into(),
+            client_order_id: "O-TEST-RECONCILE".into(),
+            tif: "GTC".into(),
+            post_only: true,
+            maker_fee_rate: "0".into(),
+            taker_fee_rate: "0".into(),
+        };
+        let outcome = place_limit_with_reconcile(&client, request, false).await;
+        match outcome {
+            SubmitOutcome::Order(row) => {
+                assert_eq!(row.order_id, Some(77));
+                assert_eq!(row.status.as_deref(), Some("NEW"));
+            }
+            _ => panic!("ambiguous submit should reconcile to the venue order"),
+        }
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn maker_cleanup_scoping_ignores_simulator_legacy_terminal_and_pending_cancel_orders() {
+        let desk = |client_id: Option<&str>, status: Option<&str>| DeskOrder {
+            order: crate::venue::model::EngineOrder {
+                live: "Limit".into(),
+                side: "Buy".into(),
+                price: "1.25".into(),
+                volume: "1".into(),
+                sequence: 1,
+                tif: None,
+                volume_unit: String::new(),
+                post_only: true,
+                owner_id: Some(1000),
+                requested_volume: None,
+                requested_volume_unit: None,
+                timestamp: None,
+            },
+            status: status.map(ToOwned::to_owned),
+            client_order_id: client_id.map(ToOwned::to_owned),
+        };
+        assert!(is_live_maker_desk_order(&desk(
+            Some("O-20261229-005631-001-001-1"),
+            Some("NEW")
+        )));
+        assert!(!is_live_maker_desk_order(&desk(
+            Some("trade-sim-spot-1-1"),
+            Some("NEW")
+        )));
+        assert!(!is_live_maker_desk_order(&desk(
+            Some("seq-19"),
+            Some("NEW")
+        )));
+        assert!(!is_live_maker_desk_order(&desk(
+            Some("O-20261229-005631-001-001-1"),
+            Some("FILLED")
+        )));
+        assert!(!is_live_maker_desk_order(&desk(
+            Some("O-20261229-005631-001-001-1"),
+            Some("PENDING_CANCEL")
+        )));
     }
 }

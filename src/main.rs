@@ -22,7 +22,10 @@ use liquidity_rs::{
     quoting::{MarginConfig, QuoteConfig},
     reference::ReferencePrice,
     strategy::{SpotMarketMaker, SpotMarketMakerConfig},
-    venue::http::DemoHttpClient,
+    venue::{
+        http::DemoHttpClient,
+        model::{is_maker_owned_client_id, is_pending_cancel_order_status},
+    },
 };
 
 #[tokio::main(flavor = "multi_thread")]
@@ -270,6 +273,16 @@ async fn cancel_stale_orders(client: &DemoHttpClient) {
                     .order
                     .owner_id
                     .is_none_or(|owner| owner == client.user_id())
+            })
+            // Only this maker's own Nautilus client ids. Simulators sharing
+            // the account use `trade-sim-*`; legacy `seq-*` / `shard-*` rows
+            // are not ours to cancel. Pending cancels are already in flight.
+            .filter(|desk_order| is_maker_owned_client_id(desk_order.client_order_id.as_deref()))
+            .filter(|desk_order| {
+                !desk_order
+                    .status
+                    .as_deref()
+                    .is_some_and(is_pending_cancel_order_status)
             })
             .collect();
         if stale.is_empty() {

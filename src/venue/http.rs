@@ -6,9 +6,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use super::model::{
-    AmendOrderRequest, AssetsResponse, BookView, CancelOrderRequest, DepthView, DeskOrder,
-    ErrorEnvelope, EventId, EventsResponse, NewLimitOrder, OpenOrderRow, OrderIntentResponse,
-    OrdersView, PlaceBatchOutcome, PlaceBatchRequest, PlaceOrderRequest, PublicBackendsResponse,
+    AmendOrderRequest, AssetsResponse, BookView, CancelOrderRequest, DepthView, DeskOrder, EventId,
+    EventsResponse, NewLimitOrder, OpenOrderRow, OrderIntentResponse, OrdersView,
+    PlaceBatchOutcome, PlaceBatchRequest, PlaceOrderRequest, PublicBackendsResponse,
     PublicBookResponse, PublicCatalogResponse, PublicTarget, StateResponse, SymbolConfig,
     SymbolView, WriteResponse,
 };
@@ -29,6 +29,23 @@ pub enum VenueError {
     InvalidJson(#[from] serde_json::Error),
     #[error("venue catalogue missing target {0}")]
     MissingTarget(String),
+}
+
+impl VenueError {
+    pub fn is_order_not_found(&self) -> bool {
+        match self {
+            Self::Api {
+                status,
+                kind,
+                message,
+            } => {
+                kind.as_deref() == Some("order_not_found")
+                    || (*status == StatusCode::BAD_REQUEST
+                        && message.eq_ignore_ascii_case("Unknown order sent."))
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -270,13 +287,11 @@ impl DemoHttpClient {
         let status = response.status();
         let bytes = response.bytes().await?;
         if !status.is_success() {
-            let envelope = serde_json::from_slice::<ErrorEnvelope>(&bytes).ok();
+            let (kind, message) = parse_api_error(&bytes);
             return Err(VenueError::Api {
                 status,
-                kind: envelope.as_ref().and_then(|error| error.error.kind.clone()),
-                message: envelope
-                    .map(|error| error.error.message)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
+                kind,
+                message,
             });
         }
         // The BFF flattening repeats `intent_id` in each result. Deserializing
@@ -345,6 +360,36 @@ impl DemoHttpClient {
         .await
     }
 
+    /// Queries a single order by its client order id through the Binance-shaped
+    /// exchange endpoints. This remains reliable after terminal fills/cancels
+    /// (unlike openOrders) and is used to reconcile ambiguous submit outcomes.
+    pub async fn order_by_client_id(
+        &self,
+        client_order_id: &str,
+        derivative: bool,
+    ) -> Result<Option<OpenOrderRow>, VenueError> {
+        let path = if derivative {
+            "/fapi/v1/order"
+        } else {
+            "/api/v3/order"
+        };
+        match self
+            .get::<OpenOrderRow>(
+                path,
+                &[
+                    ("symbol", self.target.clone()),
+                    ("origClientOrderId", client_order_id.to_string()),
+                    ("userId", self.user_id.to_string()),
+                ],
+            )
+            .await
+        {
+            Ok(row) => Ok(Some(row)),
+            Err(error) if error.is_order_not_found() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn events(
         &self,
         after: Option<EventId>,
@@ -394,17 +439,40 @@ impl DemoHttpClient {
         let status = response.status();
         let bytes = response.bytes().await?;
         if !status.is_success() {
-            let envelope = serde_json::from_slice::<ErrorEnvelope>(&bytes).ok();
+            let (kind, message) = parse_api_error(&bytes);
             return Err(VenueError::Api {
                 status,
-                kind: envelope.as_ref().and_then(|error| error.error.kind.clone()),
-                message: envelope
-                    .map(|error| error.error.message)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
+                kind,
+                message,
             });
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+fn parse_api_error(bytes: &[u8]) -> (Option<String>, String) {
+    let fallback = String::from_utf8_lossy(bytes).into_owned();
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return (None, fallback);
+    };
+    let nested = value.get("error");
+    let kind = nested
+        .and_then(|error| error.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("kind").and_then(serde_json::Value::as_str))
+        .map(ToOwned::to_owned);
+    let message = nested
+        .and_then(|error| {
+            error
+                .get("message")
+                .or_else(|| error.get("msg"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| value.get("msg").and_then(serde_json::Value::as_str))
+        .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+        .map(ToOwned::to_owned)
+        .unwrap_or(fallback);
+    (kind, message)
 }
 
 fn book_spread(depth: &DepthView) -> Option<String> {
@@ -524,5 +592,70 @@ mod tests {
         assert!(request.contains("\"client_order_id\":\"batch-1\""));
         assert!(request.contains("\"client_order_id\":\"batch-2\""));
         assert!(request.contains("\"target\":\"gbpusd\""));
+    }
+    #[test]
+    fn parse_api_error_reads_flat_and_nested_envelopes() {
+        let flat = br#"{"code":-2011,"kind":"order_not_found","msg":"Unknown order sent."}"#;
+        let (kind, message) = parse_api_error(flat);
+        assert_eq!(kind.as_deref(), Some("order_not_found"));
+        assert_eq!(message, "Unknown order sent.");
+
+        let nested = br#"{"error":{"kind":"duplicate_client_key","message":"duplicate"}}"#;
+        let (kind, message) = parse_api_error(nested);
+        assert_eq!(kind.as_deref(), Some("duplicate_client_key"));
+        assert_eq!(message, "duplicate");
+
+        let plain = b"gateway unavailable";
+        assert_eq!(parse_api_error(plain), (None, "gateway unavailable".into()));
+    }
+
+    #[tokio::test]
+    async fn order_lookup_by_client_id_uses_exchange_endpoint_and_handles_not_found() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let not_found =
+                r#"{"code":-2011,"kind":"order_not_found","msg":"Unknown order sent."}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                not_found.len(),
+                not_found
+            );
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 8192];
+                let read = stream.read(&mut buffer).await.unwrap();
+                server_requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).to_string());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = DemoHttpClient::new(&format!("http://{addr}"), "spyiusd", 1000).unwrap();
+        assert!(
+            client
+                .order_by_client_id("O-TEST-1", false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            client
+                .order_by_client_id("O-TEST-2", true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].starts_with("GET /api/v3/order?"));
+        assert!(requests[0].contains("symbol=spyiusd"));
+        assert!(requests[0].contains("origClientOrderId=O-TEST-1"));
+        assert!(requests[0].contains("userId=1000"));
+        assert!(requests[1].starts_with("GET /fapi/v1/order?"));
+        assert!(requests[1].contains("origClientOrderId=O-TEST-2"));
     }
 }

@@ -147,6 +147,12 @@ pub struct OrdersView {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DeskOrder {
     pub order: EngineOrder,
+    /// Top-level venue lifecycle status (`NEW`, `PENDING_CANCEL`, ...).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Venue client order id used to scope cleanup to this bot's own orders.
+    #[serde(default)]
+    pub client_order_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -447,7 +453,13 @@ pub struct OpenOrderRow {
     #[serde(default)]
     pub orig_qty: String,
     #[serde(default)]
+    pub executed_qty: Option<String>,
+    #[serde(default)]
     pub side: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub intent_id: Option<String>,
     #[serde(default)]
     pub time: Option<u64>,
     #[serde(default)]
@@ -465,7 +477,41 @@ pub struct OpenOrderDesk {
 }
 
 impl OpenOrderRow {
+    pub fn is_terminal(&self) -> bool {
+        self.status.as_deref().is_some_and(is_terminal_order_status)
+    }
+
+    pub fn is_pending_cancel(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_some_and(is_pending_cancel_order_status)
+    }
+
+    /// Convert an open-order row into the desk projection. Terminal rows can
+    /// linger in the venue's owner index after fills/cancels, so they must not
+    /// be treated as resting orders by cleanup or reconciliation.
     pub fn into_desk_order(self, user_id: u64) -> Option<DeskOrder> {
+        if self.is_terminal() {
+            return None;
+        }
+        self.into_desk_order_unfiltered(user_id)
+    }
+
+    /// Convert a row regardless of terminal status (used by order queries and
+    /// status reports that need to report closed orders).
+    pub fn into_desk_order_unfiltered(self, user_id: u64) -> Option<DeskOrder> {
+        let status = self
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|status| !status.is_empty())
+            .map(|status| status.to_ascii_uppercase());
+        let client_order_id = self
+            .client_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|client_order_id| !client_order_id.is_empty())
+            .map(ToOwned::to_owned);
         let timestamp = self.update_time.or(self.time);
         if let Some(mut order) = self.desk.and_then(|desk| desk.order) {
             if order.sequence == 0 {
@@ -489,7 +535,11 @@ impl OpenOrderRow {
             if order.requested_volume.is_none() && !self.orig_qty.is_empty() {
                 order.requested_volume = Some(self.orig_qty);
             }
-            return (order.sequence > 0).then_some(DeskOrder { order });
+            return (order.sequence > 0).then_some(DeskOrder {
+                order,
+                status,
+                client_order_id,
+            });
         }
         let sequence = self.order_id?;
         if sequence == 0 || self.price.is_empty() || self.orig_qty.is_empty() {
@@ -515,8 +565,34 @@ impl OpenOrderRow {
                 requested_volume_unit: Some("base".to_string()),
                 timestamp,
             },
+            status,
+            client_order_id,
         })
     }
+}
+
+/// Terminal exchange statuses from the Binance-shaped order endpoints.
+pub fn is_terminal_order_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "FILLED" | "CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED"
+    )
+}
+
+pub fn is_pending_cancel_order_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "PENDING_CANCEL" | "PENDING_CANCELED" | "PENDING_CANCELLED"
+    )
+}
+
+/// NautilusTrader generates maker client order ids in the `O-...` format.
+/// Trade simulators use `trade-sim-...`, and legacy book rows use `seq-N` /
+/// `shard-*`; cleanup tied to this maker must leave those alone.
+pub fn is_maker_owned_client_id(client_order_id: Option<&str>) -> bool {
+    client_order_id
+        .map(str::trim)
+        .is_some_and(|id| id.starts_with("O-"))
 }
 
 pub fn normalize_order_side(value: &str) -> String {
@@ -564,5 +640,79 @@ mod tests {
     fn perp_view_empty_positions_is_flat() {
         let view: PerpView = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(view.net_position(1), Some(dec!(0)));
+    }
+    #[test]
+    fn open_order_rows_expose_status_and_scope_helpers() {
+        let terminal: OpenOrderRow = serde_json::from_value(serde_json::json!({
+            "orderId": 5,
+            "clientOrderId": "shard-sol-buy-1",
+            "status": "FILLED",
+            "side": "BUY",
+            "price": "101",
+            "origQty": "1",
+            "desk": {"order": {"live": "Limit", "sequence": 5, "side": "Buy", "price": "101", "volume": "0"}}
+        }))
+        .unwrap();
+        assert!(terminal.is_terminal());
+        assert!(terminal.into_desk_order(1000).is_none());
+
+        let pending_cancel: OpenOrderRow = serde_json::from_value(serde_json::json!({
+            "orderId": 15,
+            "clientOrderId": "O-20261229-004724-001-001-11",
+            "status": "PENDING_CANCEL",
+            "side": "BUY",
+            "price": "50.96",
+            "origQty": "33"
+        }))
+        .unwrap();
+        assert!(pending_cancel.is_pending_cancel());
+        let desk = pending_cancel.into_desk_order(1000).unwrap();
+        assert_eq!(desk.status.as_deref(), Some("PENDING_CANCEL"));
+        assert_eq!(
+            desk.client_order_id.as_deref(),
+            Some("O-20261229-004724-001-001-11")
+        );
+        assert_eq!(desk.order.sequence, 15);
+    }
+
+    #[test]
+    fn terminal_rows_can_still_be_projected_for_order_status_reports() {
+        let row: OpenOrderRow = serde_json::from_value(serde_json::json!({
+            "orderId": 42,
+            "clientOrderId": "O-20261229-005631-001-001-1",
+            "status": "CANCELED",
+            "side": "SELL",
+            "price": "51.10",
+            "origQty": "10",
+            "type": "LIMIT_MAKER"
+        }))
+        .unwrap();
+        let desk = row.into_desk_order_unfiltered(1000).unwrap();
+        assert_eq!(desk.status.as_deref(), Some("CANCELED"));
+        assert_eq!(desk.order.side, "Sell");
+        assert_eq!(desk.order.sequence, 42);
+        assert!(desk.order.post_only);
+    }
+
+    #[test]
+    fn only_nautilus_maker_client_ids_are_maker_owned() {
+        assert!(is_maker_owned_client_id(Some(
+            "O-20261229-005631-001-001-1"
+        )));
+        assert!(!is_maker_owned_client_id(Some("trade-sim-spot-1-1")));
+        assert!(!is_maker_owned_client_id(Some("seq-19")));
+        assert!(!is_maker_owned_client_id(Some("shard-sol-buy-1")));
+        assert!(!is_maker_owned_client_id(None));
+    }
+
+    #[test]
+    fn terminal_and_pending_cancel_statuses_are_case_insensitive() {
+        for status in ["FILLED", "filled", "CANCELED", "EXPIRED", "REJECTED"] {
+            assert!(is_terminal_order_status(status), "{status}");
+        }
+        assert!(!is_terminal_order_status("NEW"));
+        assert!(!is_terminal_order_status("PENDING_CANCEL"));
+        assert!(is_pending_cancel_order_status("pending_cancel"));
+        assert!(!is_pending_cancel_order_status("NEW"));
     }
 }

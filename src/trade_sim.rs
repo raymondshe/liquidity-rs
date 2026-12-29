@@ -1120,6 +1120,9 @@ impl Bff {
         let items = rows
             .into_iter()
             .filter_map(|row| {
+                if row.is_pending_cancel() {
+                    return None;
+                }
                 let client_order_id = row.client_order_id.clone();
                 let desk = row.into_desk_order(user_id)?;
                 Some(OrderItemSnap {

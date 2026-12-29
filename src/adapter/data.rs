@@ -267,6 +267,7 @@ async fn process_market_data(
     target: String,
     reference_price: ReferencePrice,
 ) {
+    let mut mark_healthy: Option<bool> = None;
     while let Some(event) = receiver.recv().await {
         match event {
             MarketDataEvent::Connected => log::info!("matchengine market data ready"),
@@ -309,12 +310,23 @@ async fn process_market_data(
             }
             MarketDataEvent::MarkPrice(mark) => {
                 if mark.healthy == Some(false) {
-                    log::warn!("venue mark price is unhealthy for {target}");
                     reference_price.clear();
+                    if mark_healthy != Some(false) {
+                        log::warn!("venue mark price is unhealthy for {target}");
+                    } else {
+                        log::debug!("venue mark price remains unhealthy for {target}");
+                    }
+                    mark_healthy = Some(false);
                     continue;
                 }
                 match mark.mark_price.parse::<Decimal>() {
-                    Ok(price) if price > Decimal::ZERO => reference_price.set(price),
+                    Ok(price) if price > Decimal::ZERO => {
+                        if mark_healthy == Some(false) {
+                            log::info!("venue mark price recovered for {target}: {price}");
+                        }
+                        mark_healthy = Some(true);
+                        reference_price.set(price);
+                    }
                     _ => log::warn!("invalid mark price for {target}: {}", mark.mark_price),
                 }
             }
@@ -334,6 +346,7 @@ async fn process_market_data(
             MarketDataEvent::Disconnected(reason) => {
                 log::warn!("market data disconnected: {reason}");
                 reference_price.clear();
+                mark_healthy = None;
                 let mut state = state.lock().expect("data state poisoned");
                 state.book = LocalBook::new();
                 state.last_quote = None;

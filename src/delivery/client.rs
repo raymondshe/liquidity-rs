@@ -254,6 +254,7 @@ impl DeliveryClient {
         let rows: Vec<OpenOrderRow> = serde_json::from_value(orders_value)?;
         let items: Vec<DeskOrder> = rows
             .into_iter()
+            .filter(|row| !row.is_pending_cancel())
             .filter_map(|row| row.into_desk_order(self.user_id))
             .map(|desk| DeskOrder {
                 order: EngineOrder {
