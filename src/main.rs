@@ -23,7 +23,7 @@ use liquidity_rs::{
     },
     config::{Config, StrategyMode},
     quoting::{MarginConfig, QuoteConfig},
-    reference::ReferencePrice,
+    reference::{ReferencePrice, VenuePosition},
     scalper::{PerpScalper, ScalpStrategyConfig},
     strategy::{SpotMarketMaker, SpotMarketMakerConfig},
     venue::{
@@ -164,6 +164,10 @@ async fn main() -> Result<()> {
         .perp
         .as_ref()
         .and_then(|perp| perp.net_position(config.venue.user_id));
+    let initial_entry_price = state
+        .perp
+        .as_ref()
+        .and_then(|perp| perp.entry_price(config.venue.user_id));
     let maker_strategy = (config.strategy == StrategyMode::Maker).then(|| {
         let mut strategy_config =
             SpotMarketMakerConfig::new(instrument_id, quote, config.market_maker.trading_enabled);
@@ -233,8 +237,35 @@ async fn main() -> Result<()> {
         );
         strategy_config.reference_price = Some(reference_price.clone());
         strategy_config.initial_position = initial_position;
+        strategy_config.initial_entry_price = initial_entry_price;
         strategy_config.recovery_initial_ms = config.market_maker.recovery_initial_ms;
         strategy_config.recovery_max_ms = config.market_maker.recovery_max_ms;
+        let venue_position = VenuePosition::new();
+        if let Some(position) = initial_position {
+            venue_position.set(position, initial_entry_price);
+        }
+        strategy_config.venue_position = Some(venue_position.clone());
+        let position_http = bootstrap.clone();
+        let user_id = config.venue.user_id;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                match position_http.state(20).await {
+                    Ok(venue) => {
+                        let Some(perp) = venue.perp.as_ref() else {
+                            continue;
+                        };
+                        let Some(position) = perp.net_position(user_id) else {
+                            continue;
+                        };
+                        venue_position.set(position, perp.entry_price(user_id));
+                    }
+                    Err(error) => log::debug!("scalp venue position sync failed: {error}"),
+                }
+            }
+        });
         strategy_config
     });
 

@@ -25,7 +25,7 @@ use nautilus_model::{
     enums::{OrderSide, TimeInForce},
     events::{
         OrderAccepted, OrderCancelRejected, OrderCanceled, OrderExpired, OrderFilled,
-        OrderModifyRejected, OrderRejected, OrderUpdated,
+        OrderModifyDenied, OrderModifyRejected, OrderRejected, OrderUpdated,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
@@ -41,7 +41,7 @@ use rust_decimal::Decimal;
 use crate::{
     config::ScalpConfig as ScalpSettings,
     recovery::{RecoveryBackoff, RecoveryGate},
-    reference::ReferencePrice,
+    reference::{ReferencePrice, VenuePosition},
     strategy::{
         amend_cooldown_delay, is_inflight_timeout_reason, is_pending_amend_reason,
         is_retryable_venue_halt_reason, is_target_closed_reason, is_vanished_order_reason,
@@ -71,6 +71,10 @@ pub struct ScalpStrategyConfig {
     /// Venue position read at startup so an existing position is managed
     /// instead of ignored until the next fill.
     pub initial_position: Option<Decimal>,
+    /// Venue-reported entry price for `initial_position`, when available.
+    pub initial_entry_price: Option<Decimal>,
+    /// Latest REST position snapshot from the execution client's sync task.
+    pub venue_position: Option<VenuePosition>,
     pub recovery_initial_ms: u64,
     pub recovery_max_ms: u64,
 }
@@ -106,6 +110,8 @@ impl ScalpStrategyConfig {
             fallback_fair_price,
             reference_price: None,
             initial_position: None,
+            initial_entry_price: None,
+            venue_position: None,
             recovery_initial_ms: 1_000,
             recovery_max_ms: 30_000,
         }
@@ -265,6 +271,7 @@ pub(crate) fn exit_trigger(
 #[derive(Clone, Copy, Debug)]
 struct ManagedOrder {
     client_order_id: ClientOrderId,
+    submitted_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -298,8 +305,11 @@ pub struct PerpScalper {
     position: Decimal,
     entry_price: Option<Decimal>,
     opened_at: Option<Instant>,
+    last_fill_at: Option<Instant>,
     cooldown_until: Option<Instant>,
     reject_backoff_until: Option<Instant>,
+    invalid_order_rejections: u32,
+    position_mismatch_seen: Option<Instant>,
     amend_cooldowns: HashMap<ClientOrderId, AmendCooldown>,
     last_status: Option<String>,
 }
@@ -311,6 +321,9 @@ impl PerpScalper {
             Duration::from_millis(config.recovery_max_ms),
         );
         let initial_position = config.initial_position.unwrap_or(Decimal::ZERO);
+        let initial_entry_price = config
+            .initial_entry_price
+            .filter(|price| *price > Decimal::ZERO);
         let fallback_fair_price = config.fallback_fair_price;
         Self {
             core: StrategyCore::new(config.base.clone()),
@@ -325,10 +338,13 @@ impl PerpScalper {
             exit_is_ioc: false,
             exit_submitted_at: None,
             position: initial_position,
-            entry_price: None,
+            entry_price: initial_entry_price,
             opened_at: (initial_position != Decimal::ZERO).then(Instant::now),
+            last_fill_at: None,
             cooldown_until: None,
             reject_backoff_until: None,
+            invalid_order_rejections: 0,
+            position_mismatch_seen: None,
             amend_cooldowns: HashMap::new(),
             last_status: None,
         }
@@ -569,7 +585,13 @@ impl PerpScalper {
         );
         let client_order_id = order.client_order_id();
         self.submit_order(order, None, None, None)?;
-        self.set_entry(is_bid, Some(ManagedOrder { client_order_id }));
+        self.set_entry(
+            is_bid,
+            Some(ManagedOrder {
+                client_order_id,
+                submitted_at: Instant::now(),
+            }),
+        );
         log::info!("scalp entry quote {side:?} {quantity} @ {price} id={client_order_id}");
         Ok(())
     }
@@ -592,16 +614,12 @@ impl PerpScalper {
             self.remove_order(active.client_order_id);
             return Ok(());
         }
-        if self.exit_is_ioc
-            && snapshot.pending
-            && self
-                .exit_submitted_at
-                .is_some_and(|at| at.elapsed() > Duration::from_secs(18))
-        {
+        if self.exit_is_ioc && active.submitted_at.elapsed() > Duration::from_secs(4) {
             log::warn!(
-                "scalp IOC exit {} remained pending for >18s; cancelling",
+                "scalp IOC exit {} did not settle within 4s; cancelling to reconcile",
                 active.client_order_id
             );
+            self.exit_submitted_at = Some(Instant::now());
             self.cancel_order_if_not_pending(active.client_order_id)?;
         }
         Ok(())
@@ -644,7 +662,10 @@ impl PerpScalper {
         );
         let client_order_id = order.client_order_id();
         self.submit_order(order, None, None, None)?;
-        self.exit_order = Some(ManagedOrder { client_order_id });
+        self.exit_order = Some(ManagedOrder {
+            client_order_id,
+            submitted_at: Instant::now(),
+        });
         self.exit_is_ioc = true;
         self.exit_submitted_at = Some(Instant::now());
         log::info!(
@@ -690,7 +711,10 @@ impl PerpScalper {
         );
         let client_order_id = order.client_order_id();
         self.submit_order(order, None, None, None)?;
-        self.exit_order = Some(ManagedOrder { client_order_id });
+        self.exit_order = Some(ManagedOrder {
+            client_order_id,
+            submitted_at: Instant::now(),
+        });
         self.exit_is_ioc = false;
         self.exit_submitted_at = Some(Instant::now());
         log::info!(
@@ -699,11 +723,103 @@ impl PerpScalper {
         Ok(())
     }
 
+    /// Recover from a private-stream/cancel race where a partial or terminal
+    /// fill was not delivered locally. The venue REST position sync is the
+    /// authority once it observed the position after our latest local fill and
+    /// pending strategy orders have settled.
+    fn reconcile_venue_position(&mut self, now: Instant) -> anyhow::Result<()> {
+        let Some(snapshot) = self
+            .config
+            .venue_position
+            .as_ref()
+            .and_then(VenuePosition::get)
+        else {
+            return Ok(());
+        };
+        if snapshot.position == self.position {
+            self.position_mismatch_seen = None;
+            return Ok(());
+        }
+        if self
+            .last_fill_at
+            .is_some_and(|at| snapshot.observed_at < at)
+        {
+            return Ok(());
+        }
+        // Do not overwrite state while an order whose lifecycle could still
+        // deliver a fill is in flight. If that order has outlived the expected
+        // IOC/quote lifetime, cancel it; the resulting terminal event clears
+        // the slot and lets the next refresh reconcile.
+        let stale_slots: Vec<ManagedOrder> = [self.entry_bid, self.entry_ask, self.exit_order]
+            .into_iter()
+            .flatten()
+            .filter(|order| {
+                order.submitted_at.elapsed() > Duration::from_secs(3)
+                    && snapshot.observed_at >= order.submitted_at
+            })
+            .collect();
+        if !stale_slots.is_empty() {
+            for order in stale_slots {
+                log::warn!(
+                    "scalp stale order {} blocks position reconciliation; cancelling",
+                    order.client_order_id
+                );
+                self.cancel_order_if_not_pending(order.client_order_id)?;
+            }
+            return Ok(());
+        }
+        if self.entry_bid.is_some() || self.entry_ask.is_some() || self.exit_order.is_some() {
+            return Ok(());
+        }
+        // Require two distinct REST snapshots to confirm a drift before
+        // overriding fills, so one stale read racing a fast entry cannot
+        // overwrite the local position.
+        if self.position_mismatch_seen == Some(snapshot.observed_at) {
+            return Ok(());
+        }
+        if self.position_mismatch_seen.is_none() {
+            self.position_mismatch_seen = Some(snapshot.observed_at);
+            return Ok(());
+        }
+        self.position_mismatch_seen = Some(snapshot.observed_at);
+        let old = self.position;
+        let old_entry = self.entry_price;
+        self.position = snapshot.position;
+        if snapshot.position == Decimal::ZERO {
+            if old != Decimal::ZERO {
+                log::warn!(
+                    "scalp reconciled flat from venue (local position {old}); pausing before re-entry"
+                );
+                self.cooldown_until = Some(now + Duration::from_millis(self.config.cooldown_ms));
+            }
+            self.entry_price = None;
+            self.opened_at = None;
+        } else {
+            let same_sign = (old > Decimal::ZERO && snapshot.position > Decimal::ZERO)
+                || (old < Decimal::ZERO && snapshot.position < Decimal::ZERO);
+            if !same_sign || old_entry.is_none() {
+                self.entry_price = snapshot.entry_price.or(old_entry);
+            }
+            if !same_sign || self.opened_at.is_none() {
+                self.opened_at = Some(now);
+            }
+            log::warn!(
+                "scalp reconciled position from venue: local={old} venue={} entry={:?}",
+                snapshot.position,
+                self.entry_price
+            );
+        }
+        self.reject_backoff_until = None;
+        self.invalid_order_rejections = 0;
+        Ok(())
+    }
+
     fn tick(&mut self) -> anyhow::Result<()> {
         let Some(instrument) = self.instrument.clone() else {
             return Ok(());
         };
         let now = Instant::now();
+        self.reconcile_venue_position(now)?;
         match self.recovery.poll(now) {
             RecoveryGate::Ready { retried } => {
                 if retried {
@@ -945,6 +1061,10 @@ impl PerpScalper {
             self.opened_at = Some(now);
         }
         self.position = new;
+        self.last_fill_at = Some(now);
+        self.position_mismatch_seen = None;
+        self.invalid_order_rejections = 0;
+        self.reject_backoff_until = None;
         let closed = self
             .cache()
             .order(&event.client_order_id)
@@ -972,8 +1092,27 @@ nautilus_strategy!(PerpScalper, {
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
         let reason = event.reason.as_str();
-        log::warn!("scalp order rejected {}: {reason}", event.client_order_id);
         self.remove_order(event.client_order_id);
+        if reason.eq_ignore_ascii_case("invalid_order") {
+            self.invalid_order_rejections = self.invalid_order_rejections.saturating_add(1);
+            if self.invalid_order_rejections == 1 {
+                log::warn!(
+                    "scalp order rejected {}: invalid_order; awaiting venue position reconciliation",
+                    event.client_order_id
+                );
+            } else {
+                log::debug!(
+                    "scalp order rejected {}: invalid_order (attempt {})",
+                    event.client_order_id,
+                    self.invalid_order_rejections
+                );
+            }
+            let backoff_ms =
+                (500u64.saturating_mul(u64::from(self.invalid_order_rejections))).min(5_000);
+            self.reject_backoff_until = Some(Instant::now() + Duration::from_millis(backoff_ms));
+            return;
+        }
+        log::warn!("scalp order rejected {}: {reason}", event.client_order_id);
         if is_retryable_venue_halt_reason(reason) {
             self.begin_recovery(reason, is_target_closed_reason(reason));
         } else {
@@ -1005,6 +1144,18 @@ nautilus_strategy!(PerpScalper, {
 
     fn on_order_updated(&mut self, event: OrderUpdated) {
         self.amend_cooldowns.remove(&event.client_order_id);
+    }
+
+    fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
+        let reason = event.reason.as_str();
+        let normalized = reason.trim().to_ascii_lowercase();
+        if is_vanished_order_reason(reason) || normalized.contains("already closed") {
+            log::debug!(
+                "scalp dropping closed order {} after modify denied: {reason}",
+                event.client_order_id
+            );
+            self.remove_order(event.client_order_id);
+        }
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
@@ -1099,10 +1250,16 @@ impl DataActor for PerpScalper {
         self.exit_is_ioc = false;
         self.exit_submitted_at = None;
         self.position = self.config.initial_position.unwrap_or(Decimal::ZERO);
-        self.entry_price = None;
+        self.entry_price = self
+            .config
+            .initial_entry_price
+            .filter(|price| *price > Decimal::ZERO);
         self.opened_at = (self.position != Decimal::ZERO).then(Instant::now);
+        self.last_fill_at = None;
         self.cooldown_until = None;
         self.reject_backoff_until = None;
+        self.invalid_order_rejections = 0;
+        self.position_mismatch_seen = None;
         self.amend_cooldowns.clear();
         self.last_status = None;
         self.recovery = RecoveryBackoff::new(

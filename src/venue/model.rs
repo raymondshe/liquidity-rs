@@ -141,6 +141,8 @@ pub struct PerpPosition {
     #[serde(default)]
     pub size: String,
     #[serde(default)]
+    pub entry_price: String,
+    #[serde(default)]
     pub state: String,
 }
 
@@ -176,6 +178,35 @@ impl PerpView {
                     .parse::<Decimal>()
                     .ok()
                     .map(|size| total + size)
+            })
+    }
+
+    /// Venue-reported entry price for the user's open position. Returns
+    /// `None` when flat or when the venue did not report a positive entry.
+    pub fn entry_price(&self, user_id: u64) -> Option<Decimal> {
+        let instrument = self.instrument;
+        self.positions
+            .iter()
+            .map(|entry| &entry.position)
+            .filter(|position| !position.state.eq_ignore_ascii_case("closed"))
+            .filter(|position| {
+                instrument.is_none() || position.instrument.is_none_or(|id| Some(id) == instrument)
+            })
+            .filter(|position| position.user.is_none_or(|user| user == user_id))
+            .filter(|position| {
+                position
+                    .size
+                    .trim()
+                    .parse::<Decimal>()
+                    .is_ok_and(|size| size != Decimal::ZERO)
+            })
+            .find_map(|position| {
+                position
+                    .entry_price
+                    .trim()
+                    .parse::<Decimal>()
+                    .ok()
+                    .filter(|price| *price > Decimal::ZERO)
             })
     }
 
@@ -728,6 +759,21 @@ mod tests {
         .unwrap();
         assert_eq!(view.net_position(1), Some(dec!(-0.0007)));
         assert_eq!(view.net_position(2), Some(dec!(5)));
+    }
+
+    #[test]
+    fn perp_view_exposes_the_open_position_entry_price() {
+        let view: PerpView = serde_json::from_value(serde_json::json!({
+            "instrument": 1,
+            "positions": [
+                {"position": {"user": 6, "instrument": 1, "size": "0.0005", "entry_price": "48243.06", "state": "Open"}},
+                {"position": {"user": 6, "instrument": 1, "size": "0", "entry_price": "48000", "state": "Closed"}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(view.net_position(6), Some(dec!(0.0005)));
+        assert_eq!(view.entry_price(6), Some(dec!(48243.06)));
+        assert_eq!(view.entry_price(7), None);
     }
 
     #[test]

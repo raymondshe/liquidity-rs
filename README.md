@@ -410,7 +410,7 @@ set +a
 - **Options crossing protection** — live-book crossing buffer (3 ticks default) plus cancel/replace on `amend_would_cross`; place prices are clamped with the same live book.
 - **Venue ledger resets** — `no ledger intent for engine sequence …` and `no perp order for sequence …` mean the venue forgot the order. The adapter closes it locally and the strategy re-submits; a stale venue order is cleaned by the orphan sweep.
 - **Mark-risk halts** — a 503 such as `perp mark is older than 5000 ms` or `no fresh index sources` means the venue did not create the order. The adapter treats it as a retryable rejection, clears the slot, and re-submits when the mark is healthy instead of leaving the strategy stuck.
-- **Immediate IOC fills** — the private event stream can publish a fill before the submit intent response maps the engine sequence to a client order id. Unknown-sequence events are buffered briefly and replayed when `accept_order` binds the sequence, so IOC scalper fills are not lost.
+- **Immediate IOC fills** — the private event stream can publish a fill before the submit intent response maps the engine sequence to a client order id. Unknown-sequence events are buffered briefly and replayed when `accept_order` binds the sequence. A terminal cancel/expire event also carries the unexecuted remainder; if the tracked fill is short of `quantity - remainder`, the adapter synthesizes the missing fill before emitting the cancel. The scalper additionally reconciles its position from the 2s venue account snapshot after a rejected reduce-only exit or stale IOC, so a private-stream gap can never trap it in an `invalid_order` retry loop.
 
 ## Operations
 

@@ -73,10 +73,57 @@ mod tests {
     }
 
     #[test]
+    fn venue_position_keeps_the_authoritative_entry_and_timestamp() {
+        let venue = VenuePosition::new();
+        assert!(venue.get().is_none());
+        venue.set(dec!(0.0005), Some(dec!(48243.06)));
+        let snapshot = venue.get().unwrap();
+        assert_eq!(snapshot.position, dec!(0.0005));
+        assert_eq!(snapshot.entry_price, Some(dec!(48243.06)));
+        venue.set(dec!(0), None);
+        let snapshot = venue.get().unwrap();
+        assert_eq!(snapshot.position, dec!(0));
+        assert_eq!(snapshot.entry_price, None);
+    }
+
+    #[test]
     fn clear_removes_the_observation() {
         let reference = ReferencePrice::new(Duration::from_secs(5));
         reference.set(dec!(48375.5));
         reference.clear();
         assert_eq!(reference.get(), None);
+    }
+}
+
+/// Latest authoritative venue position snapshot shared between the periodic
+/// position sync and a strategy. `observed_at` stamps each REST read so a
+/// strategy can ignore stale observations from before its latest fill.
+#[derive(Clone, Copy, Debug)]
+pub struct VenuePositionSnapshot {
+    pub position: Decimal,
+    pub entry_price: Option<Decimal>,
+    pub observed_at: Instant,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VenuePosition {
+    observation: Arc<Mutex<Option<VenuePositionSnapshot>>>,
+}
+
+impl VenuePosition {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, position: Decimal, entry_price: Option<Decimal>) {
+        *self.observation.lock().expect("venue position poisoned") = Some(VenuePositionSnapshot {
+            position,
+            entry_price,
+            observed_at: Instant::now(),
+        });
+    }
+
+    pub fn get(&self) -> Option<VenuePositionSnapshot> {
+        *self.observation.lock().expect("venue position poisoned")
     }
 }

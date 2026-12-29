@@ -2743,6 +2743,20 @@ fn quantity_from_decimal(value: Decimal) -> Quantity {
         .unwrap_or_else(|_| Quantity::from(value.normalize().to_string().as_str()))
 }
 
+/// The venue's terminal cancel/expire event carries the unexecuted remainder.
+/// If our tracked filled quantity is below `quantity - remaining`, the private
+/// stream omitted a fill (for example when the user-scoped event normalizer
+/// resolved the cancel but not the fill during the bind race). Infer the
+/// missing quantity so the local order and position can settle.
+fn missing_fill_quantity(quantity: Decimal, filled: Decimal, remaining: Decimal) -> Decimal {
+    if quantity <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let remaining = remaining.clamp(Decimal::ZERO, quantity);
+    let expected_filled = (quantity - remaining).max(Decimal::ZERO);
+    (expected_filled - filled).max(Decimal::ZERO)
+}
+
 const PENDING_EVENT_TTL: Duration = Duration::from_secs(10);
 const MAX_PENDING_EVENTS: usize = 512;
 
@@ -2861,6 +2875,8 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
                 return;
             };
             let mut terminal = matches!(event.kind.as_str(), "cancelled" | "expired");
+            let quote_currency = state.quote_currency.unwrap_or(Currency::USD());
+            let mut synthetic_fills = Vec::new();
             let action = {
                 let Some(context) = state.orders.get_mut(&client_order_id) else {
                     return;
@@ -2928,8 +2944,50 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
                             None
                         }
                     }
-                    "cancelled" => Some(ExecutionAction::Canceled(order, venue_order_id)),
-                    "expired" => Some(ExecutionAction::Expired(order, venue_order_id)),
+                    "cancelled" | "expired" => {
+                        if let Some(remaining) = event
+                            .volume
+                            .as_deref()
+                            .and_then(|volume| volume.parse::<Decimal>().ok())
+                        {
+                            let missing = missing_fill_quantity(
+                                context.current_quantity,
+                                context.filled_quantity,
+                                remaining,
+                            );
+                            if missing > Decimal::ZERO {
+                                let venue_id = venue_order_id
+                                    .unwrap_or_else(|| VenueOrderId::from(sequence.to_string()));
+                                let fill_price = context.order.price().unwrap_or_else(|| {
+                                    Price::from(context.current_price.to_string().as_str())
+                                });
+                                context.filled_quantity += missing;
+                                log::warn!(
+                                    "synthesizing missing fill for {client_order_id}: {missing} @ {fill_price} before {} (tracked filled {})",
+                                    event.kind,
+                                    context.filled_quantity - missing
+                                );
+                                synthetic_fills.push(ExecutionAction::Filled {
+                                    order: order.clone(),
+                                    venue_order_id: venue_id,
+                                    trade_id: TradeId::from(format!(
+                                        "{}-{}-reconciled",
+                                        event_id.log_index, event_id.ordinal
+                                    )),
+                                    quantity: quantity_from_decimal(missing),
+                                    price: fill_price,
+                                    quote_currency,
+                                    commission: None,
+                                    liquidity_side: LiquiditySide::Taker,
+                                });
+                            }
+                        }
+                        if event.kind == "cancelled" {
+                            Some(ExecutionAction::Canceled(order, venue_order_id))
+                        } else {
+                            Some(ExecutionAction::Expired(order, venue_order_id))
+                        }
+                    }
                     "rejected" => {
                         let reason = event
                             .reason
@@ -2979,7 +3037,8 @@ fn process_match_event(emitter: &ExecutionEventEmitter, state: &SharedState, eve
                     .sequences
                     .retain(|_, mapped| *mapped != client_order_id);
             }
-            action.into_iter().collect()
+            synthetic_fills.extend(action);
+            synthetic_fills
         }
     };
 
@@ -3190,6 +3249,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rust_decimal_macros::dec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use nautilus_model::events::OrderEventAny;
 
     use super::*;
     use crate::venue::model::{Balance, WriteResponse};
@@ -3897,6 +3958,91 @@ mod tests {
             })
         );
     }
+    #[test]
+    fn cancelled_event_with_missing_fill_emits_fill_before_cancel() {
+        let client_order_id = ClientOrderId::from("O-TEST-CANCEL-FILL");
+        let order = test_order(client_order_id);
+        let state = Arc::new(Mutex::new(ExecutionState {
+            base_currency: Some(Currency::from("BTC")),
+            quote_currency: Some(Currency::from("USDT")),
+            ..Default::default()
+        }));
+        state.lock().unwrap().sequences.insert(42, client_order_id);
+        state.lock().unwrap().orders.insert(
+            client_order_id,
+            OrderContext {
+                order,
+                client_order_id,
+                venue_order_id: Some(VenueOrderId::from("42")),
+                intent_id: None,
+                amend_intent_id: None,
+                current_price: dec!(100),
+                current_quantity: dec!(0.0100),
+                filled_quantity: dec!(0),
+                accepted: true,
+                pending_amend: false,
+                amend_token: 0,
+                amend_base_sequence: None,
+                last_event_id: None,
+                updated_at: Instant::now(),
+            },
+        );
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            nautilus_model::identifiers::TraderId::from("TESTER-001"),
+            AccountId::from("MATCHENGINE-001"),
+            AccountType::Margin,
+            None,
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        let cancelled: MatchEvent = serde_json::from_value(serde_json::json!({
+            "event_id": {"log_index": 60, "ordinal": 1},
+            "kind": "cancelled",
+            "order_sequence": 42,
+            "side": "Sell",
+            "price": "100.00",
+            "volume": "0.0050"
+        }))
+        .unwrap();
+        process_match_event(&emitter, &state, cancelled);
+        assert!(!state.lock().unwrap().orders.contains_key(&client_order_id));
+        assert!(!state.lock().unwrap().sequences.contains_key(&42));
+
+        let first = receiver.try_recv().unwrap();
+        match first {
+            ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                assert_eq!(fill.last_qty.as_decimal(), dec!(0.0050));
+                assert_eq!(fill.last_px.as_decimal(), dec!(100));
+            }
+            other => panic!("expected synthetic fill first, got {other:?}"),
+        }
+        let second = receiver.try_recv().unwrap();
+        assert!(matches!(
+            second,
+            ExecutionEvent::Order(OrderEventAny::Canceled(_))
+        ));
+    }
+
+    #[test]
+    fn terminal_remainder_infers_missing_ioc_fills() {
+        // Sell 0.001 with 0.0005 unexecuted remainder and no tracked fill yet.
+        assert_eq!(
+            missing_fill_quantity(dec!(0.001), dec!(0), dec!(0.0005)),
+            dec!(0.0005)
+        );
+        // Already accounted fill is not duplicated.
+        assert_eq!(
+            missing_fill_quantity(dec!(0.001), dec!(0.0005), dec!(0.0005)),
+            dec!(0)
+        );
+        // Full cancel with no fills has nothing to synthesize.
+        assert_eq!(
+            missing_fill_quantity(dec!(0.001), dec!(0), dec!(0.001)),
+            dec!(0)
+        );
+    }
+
     #[test]
     fn explicit_submit_rejections_are_only_4xx_or_risk_halts() {
         let api = |status: u16, message: &str| VenueError::Api {

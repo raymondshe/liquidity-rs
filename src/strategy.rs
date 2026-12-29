@@ -14,8 +14,8 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, TimeInForce},
     events::{
-        OrderAccepted, OrderCanceled, OrderExpired, OrderFilled, OrderModifyRejected,
-        OrderRejected, OrderUpdated,
+        OrderAccepted, OrderCanceled, OrderExpired, OrderFilled, OrderModifyDenied,
+        OrderModifyRejected, OrderRejected, OrderUpdated,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
@@ -733,6 +733,18 @@ nautilus_strategy!(SpotMarketMaker, {
 
     fn on_order_updated(&mut self, event: OrderUpdated) {
         self.amend_cooldowns.remove(&event.client_order_id);
+    }
+
+    fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
+        let reason = event.reason.as_str();
+        if is_vanished_order_reason(reason) || normalized_reason(reason).contains("already closed")
+        {
+            log::debug!(
+                "dropping closed order {} after modify denied: {reason}",
+                event.client_order_id
+            );
+            self.remove_order(event.client_order_id);
+        }
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
