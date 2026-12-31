@@ -21,7 +21,7 @@ Spot and perpetual market makers share the NautilusTrader LiveNode runtime, whil
 |---|---|---|
 | `liquidity-rs` | GBP/USD spot | Nautilus adapter, ledger intent polling, event feed |
 | `liquidity-rs` | SPYI/USD spot | Same spot stack on target `spyiusd`, user `1000` |
-| `liquidity-rs` | XAU/USD spot | Same spot stack on target `xauusd`, user `6`; static fallback anchor |
+| `liquidity-rs` | XAU/USD spot | Same spot stack on target `xauusd`, user `6`; follows `quick-xau-index` venue mark |
 | `liquidity-rs` | BTC/USDT perpetual | Nautilus adapter, mark-price reference, margin account |
 | `liquidity-rs` | BTC/USDT perpetual scalper | Same perp adapter with `MM_STRATEGY=scalp`; tight passive entries and reduce-only exits |
 | `options_mm` | QQQ options | Native `/options/v1` chain and order APIs |
@@ -111,16 +111,26 @@ Stop with `Ctrl-C`; the node cancels strategy orders but does not flatten invent
 
 ### XAU/USD spot
 
-XAU/USD (`DEMO_TARGET=xauusd`, account `6`) uses the same spot maker stack. The quickstart has no
-external mark source for this target, so the supervisor fixes the fair value with
-`MM_STATIC_FAIR_PRICE` / `MM_FALLBACK_FAIR_PRICE` (`MM_XAU_FAIR_PRICE`, 2050), disables depth
-jitter, and sets `MM_INVENTORY_SKEW=0` to avoid self-referential quote-mid drift in the empty-book
-lab. A dedicated `trade_sim` process on funded account `1000` drives self-contained spot
-round-trip prints on the same target.
+XAU/USD (`DEMO_TARGET=xauusd`, account `6`) uses the same spot maker stack on the venue's
+`xauusd@markPrice@1s` stream. The mark is published by the `quick-xau-index` service
+(`scripts/xau-index-feed.py`), which polls public spot-gold quotes (api.gold-api.com primary,
+CNBC `XAU=` fallback) and serves the market-data mark-source contract at `/v1/mark/26`.
+`scripts/deploy-xau-index.sh` deploys the feed into `match-quickstart`, wires it into both
+`MarketDataService` CRs, and adds the market-data egress policy. The maker subscribes to the
+venue mark in `src/venue/ws.rs`; `src/adapter/data.rs` validates `markPriceUpdate` and stores it
+in `ReferencePrice`, and `src/strategy.rs` uses that fresh value as fair value (falling back to
+`MM_FALLBACK_FAIR_PRICE` and the local book at startup or when the mark is absent or unhealthy).
+Depth jitter is disabled and `MM_INVENTORY_SKEW=0` keeps the ladder from feeding back on itself.
+A dedicated `trade_sim` process on funded account `1000` drives self-contained spot round-trip
+prints on the same target.
+
+```shell
+./scripts/deploy-xau-index.sh
+```
 
 ```shell
 DEMO_TARGET=xauusd DEMO_USER_ID=6 MM_TRADING_ENABLED=true \
-MM_FALLBACK_FAIR_PRICE=2050 MM_STATIC_FAIR_PRICE=2050 \
+MM_FALLBACK_FAIR_PRICE=3565 \
 MM_ORDER_SIZE=1 MM_MAX_POSITION=100 \
 MM_HALF_SPREAD=0.5 MM_INVENTORY_SKEW=0 MM_DEPTH_LEVELS=5 \
 MM_DEPTH_STEP_BPS=4 LIQUIDITY_LOG_LEVEL=info \

@@ -408,6 +408,7 @@ impl SpotMarketMaker {
             }
             RecoveryGate::Wait { .. } => return Ok(()),
         }
+        let previous_mid = self.last_mid;
         let reference = self.config.static_fair_price.or_else(|| {
             self.config
                 .reference_price
@@ -418,6 +419,14 @@ impl SpotMarketMaker {
         if let Some(mid) = mid {
             self.last_mid = Some(mid);
         }
+        // When fair value rises, move asks up before bids: amending a bid
+        // upward while the old ask is still resting would cross our own quote
+        // and be rejected as post-only. A falling fair value already starts
+        // with the bids moving down, so only the up move needs the ask pass
+        // first.
+        let asks_first = previous_mid
+            .zip(mid)
+            .is_some_and(|(previous, next)| next > previous);
         let account = self.account_snapshot(&instrument)?;
 
         let levels = self.levels();
@@ -449,8 +458,13 @@ impl SpotMarketMaker {
         }
 
         let mut pending = Vec::new();
-        self.reconcile_side(OrderSide::Buy, &decision.bids, &instrument, &mut pending)?;
-        self.reconcile_side(OrderSide::Sell, &decision.asks, &instrument, &mut pending)?;
+        if asks_first {
+            self.reconcile_side(OrderSide::Sell, &decision.asks, &instrument, &mut pending)?;
+            self.reconcile_side(OrderSide::Buy, &decision.bids, &instrument, &mut pending)?;
+        } else {
+            self.reconcile_side(OrderSide::Buy, &decision.bids, &instrument, &mut pending)?;
+            self.reconcile_side(OrderSide::Sell, &decision.asks, &instrument, &mut pending)?;
+        }
         self.submit_pending_orders(pending)
     }
 

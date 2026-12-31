@@ -125,13 +125,13 @@ supervise perp-mm liquidity-rs-perp.log \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
-# XAU/USD spot maker. The venue has no external mark source for XAU/USD, so
-# the static fallback anchors the ladder; inventory skew is zero to keep the
-# book mid from feeding back on itself in the empty-book lab.
+# XAU/USD spot maker follows the venue `<target>@markPrice@1s` stream from
+# quick-xau-index (deploy with scripts/deploy-xau-index.sh); MM_XAU_FAIR_PRICE
+# is only the startup/offline fallback. Inventory skew is zero to keep the
+# book mid from feeding back on itself while the mark stream is unavailable.
 supervise xau-mm liquidity-rs-xau.log \
   env DEMO_TARGET=xauusd DEMO_USER_ID=6 MM_TRADING_ENABLED=true \
-  MM_FALLBACK_FAIR_PRICE="${MM_XAU_FAIR_PRICE:-2050}" \
-  MM_STATIC_FAIR_PRICE="${MM_XAU_FAIR_PRICE:-2050}" \
+  MM_FALLBACK_FAIR_PRICE="${MM_XAU_FAIR_PRICE:-3565}" \
   MM_ORDER_SIZE=1 MM_MAX_POSITION=100 MM_HALF_SPREAD=0.5 \
   MM_INVENTORY_SKEW=0 MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=4 \
   MM_DEPTH_SIZE_GROWTH=1.35 MM_DEPTH_SIZE_JITTER=0 \
