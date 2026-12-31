@@ -19,6 +19,9 @@ pub struct MarketMakerConfig {
     pub half_spread: Decimal,
     pub inventory_skew: Decimal,
     pub fallback_fair_price: Option<Decimal>,
+    /// Optional fixed fair value that overrides live quote/mark feedback
+    /// (used by targets with no external reference source).
+    pub static_fair_price: Option<Decimal>,
     pub requote_interval_ms: u64,
     pub depth_levels: usize,
     pub level_step_bps: Decimal,
@@ -129,6 +132,10 @@ impl Config {
         {
             bail!("invalid market-maker limits");
         }
+        let static_fair_price = optional_decimal_env("MM_STATIC_FAIR_PRICE")?;
+        if static_fair_price.is_some_and(|price| price <= Decimal::ZERO) {
+            bail!("MM_STATIC_FAIR_PRICE must be positive");
+        }
         if scalp_order_size <= Decimal::ZERO
             || scalp_max_position < scalp_order_size
             || scalp_half_spread_bps <= Decimal::ZERO
@@ -156,6 +163,7 @@ impl Config {
                 half_spread,
                 inventory_skew,
                 fallback_fair_price: optional_decimal_env("MM_FALLBACK_FAIR_PRICE")?,
+                static_fair_price,
                 requote_interval_ms: parse_env("MM_REQUOTE_INTERVAL_MS", "500")?,
                 depth_levels,
                 level_step_bps,

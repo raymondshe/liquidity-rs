@@ -2,7 +2,7 @@
 
 Rust-native liquidity provider for the local `matchengine-raft` exchange. It runs four market-making products:
 
-- **GBP/USD and SPYI/USD spot** — NautilusTrader 0.69.0 `LiveNode`
+- **GBP/USD, SPYI/USD and XAU/USD spot** — NautilusTrader 0.69.0 `LiveNode`
 - **BTC/USDT perpetual** — NautilusTrader 0.69.0 `LiveNode`, mark-price driven maker or permanent scalper (`MM_STRATEGY=scalp`)
 - **QQQ options** — standalone Tokio engine over the native options API
 - **BTC/ETH delivery futures** — standalone Tokio engine quoting inverse coin-margined quarterly contracts
@@ -21,6 +21,7 @@ Spot and perpetual market makers share the NautilusTrader LiveNode runtime, whil
 |---|---|---|
 | `liquidity-rs` | GBP/USD spot | Nautilus adapter, ledger intent polling, event feed |
 | `liquidity-rs` | SPYI/USD spot | Same spot stack on target `spyiusd`, user `1000` |
+| `liquidity-rs` | XAU/USD spot | Same spot stack on target `xauusd`, user `6`; static fallback anchor |
 | `liquidity-rs` | BTC/USDT perpetual | Nautilus adapter, mark-price reference, margin account |
 | `liquidity-rs` | BTC/USDT perpetual scalper | Same perp adapter with `MM_STRATEGY=scalp`; tight passive entries and reduce-only exits |
 | `options_mm` | QQQ options | Native `/options/v1` chain and order APIs |
@@ -107,6 +108,30 @@ cargo run --bin liquidity-rs
 Defaults are deliberately small: `1 GBP` per order and `100 GBP` maximum net position. The bot quotes a multi-level post-only ladder around the last trade or the current book mid; `scripts/supervise-bots.sh` sets `MM_FALLBACK_FAIR_PRICE=1.3` for the empty-book quickstart GBP/USD target.
 
 Stop with `Ctrl-C`; the node cancels strategy orders but does not flatten inventory.
+
+### XAU/USD spot
+
+XAU/USD (`DEMO_TARGET=xauusd`, account `6`) uses the same spot maker stack. The quickstart has no
+external mark source for this target, so the supervisor fixes the fair value with
+`MM_STATIC_FAIR_PRICE` / `MM_FALLBACK_FAIR_PRICE` (`MM_XAU_FAIR_PRICE`, 2050), disables depth
+jitter, and sets `MM_INVENTORY_SKEW=0` to avoid self-referential quote-mid drift in the empty-book
+lab. A dedicated `trade_sim` process on funded account `1000` drives self-contained spot
+round-trip prints on the same target.
+
+```shell
+DEMO_TARGET=xauusd DEMO_USER_ID=6 MM_TRADING_ENABLED=true \
+MM_FALLBACK_FAIR_PRICE=2050 MM_STATIC_FAIR_PRICE=2050 \
+MM_ORDER_SIZE=1 MM_MAX_POSITION=100 \
+MM_HALF_SPREAD=0.5 MM_INVENTORY_SKEW=0 MM_DEPTH_LEVELS=5 \
+MM_DEPTH_STEP_BPS=4 LIQUIDITY_LOG_LEVEL=info \
+./target/debug/liquidity-rs
+```
+
+> Venue caveat (2026-12-31): the quickstart spot ledger can wedge target `6` ingestion when
+> engine fill keys collide across targets sharing `engineId 0` (`duplicate_event` in
+> `quick-spot-router-6`). Engine fills and quotes continue, but ledger order status/holds can
+> stay pending until the venue fix in
+> `matchengine-raft/reports/spot-ledger-fillkey-cross-target-collision.md` lands.
 
 ### SPYI/USD spot
 
@@ -249,7 +274,7 @@ cargo run --bin trade_sim
 
 It uses public/BFF HTTP endpoints only: `/api/v1/backends`, `/api/v1/book`, `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`, `/delivery/v1/contracts`, `/options/v1/contract` and `/api/v1/perp/account` for metadata/books, `/api/v3/openOrders` and `/fapi/v1/openOrders` for open orders, `/api/v1/orders`, `/api/v1/orders/{intent_id}`, `/api/v1/orders/cancel` and `/api/v1/orders/amend` for spot/perp/delivery, `/options/v1/orders` for options, and `/api/v1/wallet/transfer` for optional options/delivery collateral top-up. The taker defaults to dedicated account `9002`; when that account's options collateral is low it deposits from the same account's spot quote balance, and when delivery collateral is low it deposits the base coin from spot. Empty books and spot targets outside their exchange regular session (`phase=closed` /
 `marketHours.status=closed`, for example SPYI/USD outside NYSE hours) are reported as skipped cycles
-and retried on the next tick without triggering venue error backoff. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; startup and a periodic sweep cancel only stale resting orders whose `clientOrderId` starts with `trade-sim-` on that account, so manual orders sharing the account can never be cancelled. Empty/unrecognized client ids are left untouched. On a shared host the maker and simulator serialize venue writes per target through a lock file (`liquidity-rs-<target>.venue.lock` in the system temp directory), which prevents a fill from racing an in-flight amend in the local ledger for spot, perp and delivery. Consecutive maker writes leave a short handoff gap on the lease so the simulator is not starved behind a burst of queued amends. Run both spot makers (GBP/USD on `9001`, SPYI/USD on `1000`), the perp maker, perp scalper (user `6`), delivery maker, options maker and trade simulators (including the SPYI spot simulator on `1000`) under `scripts/supervise-bots.sh` to restart crashed children automatically and rotate oversized logs on restart. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
+and retried on the next tick without triggering venue error backoff. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; startup and a periodic sweep cancel only stale resting orders whose `clientOrderId` starts with `trade-sim-` on that account, so manual orders sharing the account can never be cancelled. Empty/unrecognized client ids are left untouched. On a shared host the maker and simulator serialize venue writes per target through a lock file (`liquidity-rs-<target>.venue.lock` in the system temp directory), which prevents a fill from racing an in-flight amend in the local ledger for spot, perp and delivery. Consecutive maker writes leave a short handoff gap on the lease so the simulator is not starved behind a burst of queued amends. Run all three spot makers (GBP/USD on `9001`, SPYI/USD on `1000`, XAU/USD on `6`), the perp maker, perp scalper (user `6`), delivery maker, options maker and trade simulators (including the SPYI spot simulator on `1000` and XAU spot simulator on `1000`) under `scripts/supervise-bots.sh` to restart crashed children automatically and rotate oversized logs on restart. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
 
 ## Configuration
 
@@ -290,6 +315,7 @@ set +a
 | `MM_DEPTH_SIZE_JITTER` | `0.15` | Band for size/gap random walk |
 | `MM_DEPTH_REFRESH_MS` | `4000` | Size/gap refresh cadence |
 | `MM_FALLBACK_FAIR_PRICE` | last trade | Empty-book fair value override |
+| `MM_STATIC_FAIR_PRICE` | unset | Fixed fair value override for targets with no external mark feed |
 | `MM_REQUOTE_INTERVAL_MS` | `500` | Periodic review cadence |
 | `MM_CANCEL_STALE_ON_START` | `true` | Cancel the target's stale orders before quoting |
 | `MM_RECOVERY_INITIAL_MS` | `1000` | Initial venue recovery backoff |
@@ -420,12 +446,14 @@ Logs default to suppressing the high-volume per-event INFO streams from Nautilus
 |---|---|
 | Spot | `liquidity-rs.log` |
 | SPYI/USD spot | `liquidity-rs-spyi.log` |
+| XAU/USD spot | `liquidity-rs-xau.log` |
 | Perpetual maker | `liquidity-rs-perp.log` |
 | Perpetual scalper | `liquidity-rs-perp-scalp.log` |
 | Options | `options-mm.log` |
 | Delivery | `delivery-mm.log` |
 | Trade simulator | `trade-sim.log` |
 | SPYI trade simulator | `trade-sim-spyi.log` |
+| XAU trade simulator | `trade-sim-xau.log` |
 
 Check running processes:
 

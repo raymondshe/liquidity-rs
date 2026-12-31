@@ -185,6 +185,7 @@ async fn main() -> Result<()> {
         // as SPYI/USD) follow the venue mark stream; silent streams leave the
         // reference empty so spot makers keep using their local/book fallback.
         strategy_config.reference_price = Some(reference_price.clone());
+        strategy_config.static_fair_price = config.market_maker.static_fair_price;
         if perpetual {
             strategy_config.base.strategy_id = Some(StrategyId::from("PERP_MM-001"));
             let venue_position = Arc::new(Mutex::new(initial_position));

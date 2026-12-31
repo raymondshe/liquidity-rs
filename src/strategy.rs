@@ -53,6 +53,10 @@ pub struct SpotMarketMakerConfig {
     /// with an external mark source). When a fresh value is present it
     /// replaces the local book mid as fair value.
     pub reference_price: Option<ReferencePrice>,
+    /// Fixed fair value that pins quoting to a constant anchor instead of
+    /// following the local quote mid (useful for a target with no external
+    /// mark source, where the book would otherwise feed back on itself).
+    pub static_fair_price: Option<Decimal>,
     /// Latest venue-reported signed position for perpetual markets. The local
     /// Nautilus portfolio can drift from the ledger after venue restarts or
     /// missed fills; quoting caps/skew should follow the authoritative venue.
@@ -87,6 +91,7 @@ impl SpotMarketMakerConfig {
             depth_size_jitter: Decimal::new(15, 2),
             depth_refresh_ms: 4_000,
             reference_price: None,
+            static_fair_price: None,
             venue_position: None,
             batch_placements: false,
             recovery_initial_ms: 1_000,
@@ -403,11 +408,12 @@ impl SpotMarketMaker {
             }
             RecoveryGate::Wait { .. } => return Ok(()),
         }
-        let reference = self
-            .config
-            .reference_price
-            .as_ref()
-            .and_then(ReferencePrice::get);
+        let reference = self.config.static_fair_price.or_else(|| {
+            self.config
+                .reference_price
+                .as_ref()
+                .and_then(ReferencePrice::get)
+        });
         let mid = reference.or(mid);
         if let Some(mid) = mid {
             self.last_mid = Some(mid);

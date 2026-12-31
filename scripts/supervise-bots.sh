@@ -125,6 +125,21 @@ supervise perp-mm liquidity-rs-perp.log \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
+# XAU/USD spot maker. The venue has no external mark source for XAU/USD, so
+# the static fallback anchors the ladder; inventory skew is zero to keep the
+# book mid from feeding back on itself in the empty-book lab.
+supervise xau-mm liquidity-rs-xau.log \
+  env DEMO_TARGET=xauusd DEMO_USER_ID=6 MM_TRADING_ENABLED=true \
+  MM_FALLBACK_FAIR_PRICE="${MM_XAU_FAIR_PRICE:-2050}" \
+  MM_STATIC_FAIR_PRICE="${MM_XAU_FAIR_PRICE:-2050}" \
+  MM_ORDER_SIZE=1 MM_MAX_POSITION=100 MM_HALF_SPREAD=0.5 \
+  MM_INVENTORY_SKEW=0 MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=4 \
+  MM_DEPTH_SIZE_GROWTH=1.35 MM_DEPTH_SIZE_JITTER=0 \
+  MM_DEPTH_REFRESH_MS=4000 MM_REQUOTE_INTERVAL_MS=500 \
+  LIQUIDITY_LOG_LEVEL=info \
+  ./target/debug/liquidity-rs &
+PIDS+=("$!")
+
 # Perpetual scalper on user 6 (funded through the spot->perp wallet bridge).
 # It keeps tight passive entries around the mark and exits with reduce-only
 # take-profit/IOC. Its PNL is visible on user 6 for tuning.
@@ -161,6 +176,13 @@ PIDS+=("$!")
 supervise trade-sim-spyi trade-sim-spyi.log \
   env SIM_REST_URL=http://127.0.0.1:8080 SIM_USER_ID=1000 SIM_ASSETS=spot \
   SIM_TRADING_ENABLED=true SIM_SPOT_TARGET=spyiusd SIM_SPOT_SIZE=1 \
+  SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
+  ./target/debug/trade_sim &
+PIDS+=("$!")
+
+supervise trade-sim-xau trade-sim-xau.log \
+  env SIM_REST_URL=http://127.0.0.1:8080 SIM_USER_ID=1000 SIM_ASSETS=spot \
+  SIM_TRADING_ENABLED=true SIM_SPOT_TARGET=xauusd SIM_SPOT_SIZE=1 \
   SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
   ./target/debug/trade_sim &
 PIDS+=("$!")
