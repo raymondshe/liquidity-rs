@@ -440,12 +440,18 @@ impl PerpScalper {
         &mut self,
         client_order_id: ClientOrderId,
     ) -> anyhow::Result<()> {
-        if let Some(snapshot) = self.order_snapshot(client_order_id)
-            && (snapshot.closed || snapshot.pending)
-        {
-            if snapshot.closed {
-                self.remove_order(client_order_id);
-            }
+        let Some(snapshot) = self.order_snapshot(client_order_id) else {
+            self.remove_order(client_order_id);
+            return Ok(());
+        };
+        if snapshot.closed {
+            self.remove_order(client_order_id);
+            return Ok(());
+        }
+        // A just-submitted order has no venue order id until accepted.
+        // Cancelling it now is denied locally on every tick; wait for the
+        // acceptance event (or the unresolved-submission reconciliation).
+        if snapshot.pending || !snapshot.has_venue_id {
             return Ok(());
         }
         self.cancel_order(client_order_id, None, None)

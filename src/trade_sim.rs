@@ -399,6 +399,11 @@ struct OwnedOrder {
 /// trader order that happens to share the configured user id).
 const TRADE_SIM_CLIENT_ID_PREFIX: &str = "trade-sim-";
 
+fn is_order_terminal_error(error: &anyhow::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("order_terminal") || text.contains("already terminal")
+}
+
 fn owned_open_orders(state: &StateView, user_id: u64) -> Vec<OwnedOrder> {
     state
         .orders
@@ -1839,6 +1844,10 @@ impl Simulator {
                         "trade sim cancelled stale {} order seq={} {} @ {}",
                         target, order.sequence, order.side, order.price
                     ),
+                    Err(error) if is_order_terminal_error(&error) => debug!(
+                        "trade sim stale {} order seq={} already terminal: {error}",
+                        target, order.sequence
+                    ),
                     Err(error) => warn!(
                         "trade sim stale {} order seq={} cleanup failed: {error}",
                         target, order.sequence
@@ -1850,7 +1859,8 @@ impl Simulator {
 
     async fn startup(&mut self) -> Result<()> {
         info!(
-            "trade simulator: url={} user={} assets={:?} interval_ms={} trading_enabled={}",
+            "trade simulator: pid={} url={} user={} assets={:?} interval_ms={} trading_enabled={}",
+            std::process::id(),
             self.config.rest_url,
             self.config.user_id,
             self.config

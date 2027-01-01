@@ -210,7 +210,7 @@ async fn main() -> Result<()> {
                                 if *guard != Some(position) {
                                     let previous = *guard;
                                     *guard = Some(position);
-                                    log::info!(
+                                    log::debug!(
                                         "venue perp position sync: {} -> {position}",
                                         previous.map_or_else(
                                             || "unknown".to_string(),
@@ -288,7 +288,7 @@ async fn main() -> Result<()> {
     // account update and command at INFO, which dominates multi-GB bot logs.
     // Suppress those by default; NAUTILUS_LOG overrides the full spec.
     let default_log_spec = format!(
-        "stdout={stdout_level};nautilus_model::types::quantity=Off;nautilus_trading::strategy=Warn;nautilus_execution::engine=Warn;nautilus_portfolio::portfolio=Warn"
+        "stdout={stdout_level};nautilus_model::types::quantity=Off;nautilus_common::cache=Warn;nautilus_trading::strategy=Warn;nautilus_execution::engine=Warn;nautilus_portfolio::portfolio=Warn"
     );
     let log_spec = std::env::var("NAUTILUS_LOG").unwrap_or(default_log_spec);
     let mut logging = LoggerConfig::from_spec(&log_spec).unwrap_or_else(|error| {

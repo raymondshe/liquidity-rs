@@ -64,6 +64,12 @@ const DISCONNECTED_ACCOUNT_RECONCILE_MS: u64 = 1_000;
 const ORPHAN_SWEEP_MS: u64 = 30_000;
 const AMBIGUOUS_SUBMIT_RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 const AMBIGUOUS_SUBMIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// A submit that timed out or hit a 5xx remains pending until the venue
+/// answers; after a venue outage that answer may never arrive through the
+/// original HTTP request. Reconcile those orders by client id and close them
+/// locally once the venue has been reachable and still does not know them.
+const UNRESOLVED_SUBMIT_GRACE: Duration = Duration::from_secs(35);
+const UNRESOLVED_SUBMIT_SWEEP_MS: u64 = 5_000;
 
 type SharedState = Arc<Mutex<ExecutionState>>;
 
@@ -104,6 +110,10 @@ struct ExecutionState {
     /// of the intent response, so they are replayed on `accept_order` instead
     /// of being lost with the cursor advance.
     pending_events: VecDeque<(u64, Instant, EventId, MatchEvent)>,
+    /// Consecutive "order not found by client id" answers for submissions
+    /// that are still waiting for their first venue acknowledgement. Two
+    /// misses after the grace window let a stuck order slot recover.
+    unresolved_submit_misses: HashMap<ClientOrderId, u8>,
 }
 
 fn clear_pending_amend(state: &SharedState, client_order_id: &ClientOrderId, token: u64) {
@@ -826,6 +836,7 @@ impl ExecutionClient for DemoExecutionClient {
             self.emitter.clone(),
             Arc::clone(&self.state),
             self.config.trading_enabled,
+            self.config.perpetual,
             event_rx,
             shutdown_rx,
         )));
@@ -2224,7 +2235,10 @@ async fn apply_intent_outcome(
             Some("rejected" | "failed" | "error")
         )
     {
-        let reason = intent.submit.unwrap_or(intent.state);
+        let reason = match intent.submit.as_deref() {
+            Some(value) if matches!(value, "rejected" | "failed" | "error") => value.to_string(),
+            _ => intent.state,
+        };
         DemoExecutionClient::reject_submit(state, emitter, client_order_id, &reason);
         return;
     }
@@ -2441,6 +2455,7 @@ async fn poll_execution_state(
     emitter: ExecutionEventEmitter,
     state: SharedState,
     sweep_orphans: bool,
+    derivative: bool,
     mut private_events: mpsc::Receiver<DeskPrivateEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -2448,6 +2463,8 @@ async fn poll_execution_state(
     let mut account_deadline =
         tokio::time::Instant::now() + Duration::from_millis(DISCONNECTED_ACCOUNT_RECONCILE_MS);
     let mut orphan_deadline = tokio::time::Instant::now() + Duration::from_millis(ORPHAN_SWEEP_MS);
+    let mut unresolved_deadline =
+        tokio::time::Instant::now() + Duration::from_millis(UNRESOLVED_SUBMIT_SWEEP_MS);
     let mut ws_connected = false;
     let mut event_failures = 0u64;
     let mut account_failures = 0u64;
@@ -2568,6 +2585,90 @@ async fn poll_execution_state(
                     log::debug!("orphan sweep failed: {error}");
                 }
                 orphan_deadline = tokio::time::Instant::now() + Duration::from_millis(ORPHAN_SWEEP_MS);
+            }
+            _ = tokio::time::sleep_until(unresolved_deadline) => {
+                reconcile_unresolved_submissions(&http, &emitter, &state, derivative).await;
+                unresolved_deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(UNRESOLVED_SUBMIT_SWEEP_MS);
+            }
+        }
+    }
+}
+
+/// Resolves submissions that got a timeout/5xx and never received a first
+/// acknowledgement. If the venue now knows the client id, apply that outcome;
+/// if repeated authoritative lookups return not found after the grace period,
+/// close the local order so the strategy can free the slot instead of waiting
+/// forever on an order that was never created.
+async fn reconcile_unresolved_submissions(
+    http: &DemoHttpClient,
+    emitter: &ExecutionEventEmitter,
+    state: &SharedState,
+    derivative: bool,
+) {
+    let now = Instant::now();
+    let candidates: Vec<(ClientOrderId, String)> = {
+        let state = state.lock().expect("execution state poisoned");
+        state
+            .orders
+            .iter()
+            .filter(|(_, context)| {
+                !context.accepted
+                    && context.venue_order_id.is_none()
+                    && now.duration_since(context.updated_at) >= UNRESOLVED_SUBMIT_GRACE
+            })
+            .map(|(client_order_id, _)| (*client_order_id, client_order_id.to_string()))
+            .collect()
+    };
+    for (client_order_id, client_id) in candidates {
+        match http.order_by_client_id(&client_id, derivative).await {
+            Ok(Some(row)) => {
+                state
+                    .lock()
+                    .expect("execution state poisoned")
+                    .unresolved_submit_misses
+                    .remove(&client_order_id);
+                apply_lookup_outcome(
+                    emitter,
+                    state,
+                    client_order_id,
+                    submit_outcome_from_row(row),
+                );
+            }
+            Ok(None) => {
+                let misses = {
+                    let mut state = state.lock().expect("execution state poisoned");
+                    let misses = state
+                        .unresolved_submit_misses
+                        .entry(client_order_id)
+                        .or_insert(0);
+                    *misses = misses.saturating_add(1);
+                    *misses
+                };
+                if misses >= 2 {
+                    log::warn!(
+                        "closing unresolved local order {client_order_id}: venue has no order for client id after submission grace"
+                    );
+                    let removed = {
+                        let mut state = state.lock().expect("execution state poisoned");
+                        state.unresolved_submit_misses.remove(&client_order_id);
+                        state.orders.remove(&client_order_id)
+                    };
+                    if let Some(context) = removed {
+                        emitter.emit_order_canceled(
+                            &context.order,
+                            None,
+                            get_atomic_clock_realtime().get_time_ns(),
+                        );
+                    }
+                } else {
+                    log::debug!(
+                        "unresolved submission {client_order_id} not found by client id yet ({misses}/2)"
+                    );
+                }
+            }
+            Err(error) => {
+                log::debug!("unresolved submission lookup for {client_order_id} failed: {error}");
             }
         }
     }
@@ -4155,6 +4256,76 @@ mod tests {
                 assert_eq!(row.status.as_deref(), Some("NEW"));
             }
             _ => panic!("ambiguous submit should reconcile to the venue order"),
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unresolved_submission_closes_after_two_venue_not_found_lookups() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 16_384];
+                let _ = stream.read(&mut buffer).await.unwrap();
+                let body = r#"{"error":{"code":-2011,"kind":"order_not_found","message":"Unknown order sent."}}"#;
+                let response = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = DemoHttpClient::new(&format!("http://{addr}"), "btcusdt-perp", 6).unwrap();
+        let client_order_id = ClientOrderId::from("O-TEST-UNRESOLVED");
+        let order = test_order(client_order_id);
+        let state = Arc::new(Mutex::new(ExecutionState {
+            base_currency: Some(Currency::from("BTC")),
+            quote_currency: Some(Currency::from("USDT")),
+            ..Default::default()
+        }));
+        state.lock().unwrap().orders.insert(
+            client_order_id,
+            OrderContext {
+                order,
+                client_order_id,
+                venue_order_id: None,
+                intent_id: None,
+                amend_intent_id: None,
+                current_price: dec!(100),
+                current_quantity: dec!(0.0100),
+                filled_quantity: Decimal::ZERO,
+                accepted: false,
+                pending_amend: false,
+                amend_token: 0,
+                amend_base_sequence: None,
+                last_event_id: None,
+                updated_at: Instant::now() - Duration::from_secs(40),
+            },
+        );
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            nautilus_model::identifiers::TraderId::from("TESTER-001"),
+            AccountId::from("MATCHENGINE-001"),
+            AccountType::Margin,
+            None,
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+
+        reconcile_unresolved_submissions(&client, &emitter, &state, true).await;
+        assert!(state.lock().unwrap().orders.contains_key(&client_order_id));
+        assert!(receiver.try_recv().is_err());
+
+        reconcile_unresolved_submissions(&client, &emitter, &state, true).await;
+        assert!(!state.lock().unwrap().orders.contains_key(&client_order_id));
+        match receiver.try_recv().unwrap() {
+            ExecutionEvent::Order(OrderEventAny::Canceled(event)) => {
+                assert_eq!(event.client_order_id, client_order_id);
+            }
+            other => panic!("expected canceled event, got {other:?}"),
         }
         server.await.unwrap();
     }

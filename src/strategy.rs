@@ -804,6 +804,21 @@ nautilus_strategy!(SpotMarketMaker, {
             self.remove_order(event.client_order_id);
         } else if is_retryable_venue_halt_reason(reason) {
             self.begin_recovery(reason, is_target_closed_reason(reason));
+        } else {
+            // A post-only amend can cross after the market moves or after the
+            // opposite side is still resting. Cancel and let the next requote
+            // replace the quote instead of retrying the same rejected amend
+            // every event-poll interval forever.
+            log::debug!(
+                "modify rejected {} ({reason}); cancelling to requote",
+                event.client_order_id
+            );
+            if let Err(error) = self.cancel_order(event.client_order_id, None, None) {
+                log::warn!(
+                    "cancel after modify rejection failed for {}: {error}",
+                    event.client_order_id
+                );
+            }
         }
     }
 });

@@ -1707,9 +1707,10 @@ impl Engine {
                             .saturating_mul(1u64 << shift)
                             .min(PLACE_BACKOFF_MAX_MS);
                         backoff.retry_at_ms = now.saturating_add(delay);
-                        let should_log = backoff.attempts == 1
-                            || now.saturating_sub(backoff.last_log_ms)
-                                >= PLACE_FAILURE_LOG_INTERVAL_MS;
+                        let should_log = !result.not_trading
+                            && (backoff.attempts == 1
+                                || now.saturating_sub(backoff.last_log_ms)
+                                    >= PLACE_FAILURE_LOG_INTERVAL_MS);
                         if should_log {
                             backoff.last_log_ms = now;
                             log::warn!(

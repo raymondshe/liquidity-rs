@@ -61,6 +61,19 @@ rotate_if_large() {
   fi
 }
 
+rotate_running_if_large() {
+  local log="$1"
+  local size
+  size="$(stat -f%z "$log" 2>/dev/null || stat -c%s "$log" 2>/dev/null || echo 0)"
+  if [ "$size" -gt 52428800 ]; then
+    # A supervised child appends to this log via an inherited fd. Truncate in
+    # place instead of renaming so the running writer keeps appending to the
+    # active path; keep one rotated snapshot for post-mortems.
+    cp -f "$log" "$log.1" 2>/dev/null || true
+    : > "$log"
+  fi
+}
+
 supervise() {
   local name="$1"
   local log="$2"
@@ -71,15 +84,20 @@ supervise() {
     "$@" >> "$log" 2>&1 &
     local child=$!
     local last_stop_notice=0
+    local last_rotate_check=0
     while true; do
       local state
       state="$(ps -o stat= -p "$child" 2>/dev/null | tr -d '[:space:]')"
       if [ -z "$state" ] || [[ "$state" == Z* ]]; then
         break
       fi
+      local now
+      now="$(date +%s)"
+      if [ $((now - last_rotate_check)) -ge 30 ]; then
+        last_rotate_check=$now
+        rotate_running_if_large "$log"
+      fi
       if [[ "$state" == *T* ]]; then
-        local now
-        now="$(date +%s)"
         if [ $((now - last_stop_notice)) -ge 10 ]; then
           printf '[%s] supervisor: %s pid=%s is stopped (state=%s); sending SIGCONT\n' \
             "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$child" "$state" >> "$log"
