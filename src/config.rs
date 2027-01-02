@@ -94,7 +94,10 @@ impl Config {
         let rest_url = env_or("DEMO_REST_URL", "http://127.0.0.1:8080");
         let ws_url = env_or("DEMO_WS_URL", "ws://127.0.0.1:8080/md/ws");
         let target = env_or("DEMO_TARGET", "gbpusd");
-        let default_user_id = if target.to_ascii_lowercase().contains("perp") {
+        let strategy = StrategyMode::parse(&env_or("MM_STRATEGY", "maker"))?;
+        let default_user_id = if strategy == StrategyMode::Scalp {
+            "6"
+        } else if target.to_ascii_lowercase().contains("perp") {
             "2"
         } else {
             "1"
@@ -112,7 +115,6 @@ impl Config {
         let recovery_initial_ms = parse_env("MM_RECOVERY_INITIAL_MS", "1000")?;
         let recovery_max_ms = parse_env("MM_RECOVERY_MAX_MS", "30000")?;
         let order_rotate_events = parse_env("MM_ORDER_ROTATE_EVENTS", "4096")?;
-        let strategy = StrategyMode::parse(&env_or("MM_STRATEGY", "maker"))?;
         let scalp_order_size = parse_env("SCALP_ORDER_SIZE", "0.001")?;
         let scalp_max_position = parse_env("SCALP_MAX_POSITION", "0.01")?;
         let scalp_half_spread_bps = parse_env("SCALP_HALF_SPREAD_BPS", "0.5")?;

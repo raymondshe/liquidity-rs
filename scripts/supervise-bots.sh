@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Supervise the spot maker, perp maker, delivery maker, options maker and trade simulator.
-# Account mapping: makers use 1 spot, 2 perpetual (maker/scalper), 3 delivery,
-# 4 options; simulators use 1001 spot, 1002 perpetual, 1003 delivery, 4 options.
+# Account mapping: makers use 1 spot, 2 perpetual maker, 3 delivery, 4 options;
+# the perp scalper uses 6; trade simulators all use 5.
 # Restarts any exited child and rotates oversized logs on restart.
 set -u
 
@@ -160,11 +160,11 @@ supervise xau-mm liquidity-rs-xau.log \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
-# Perpetual scalper shares the perpetual account (user 2), with distinct
-# client order tags so maker/scalper orders cannot collide. It keeps tight
-# passive entries around the mark and exits with reduce-only take-profit/IOC.
+# Perpetual scalper on user 6 (distinct from the perp maker on account 2).
+# It keeps tight passive entries around the mark and exits with reduce-only
+# take-profit/IOC.
 supervise perp-scalp liquidity-rs-perp-scalp.log \
-  env DEMO_USER_ID=2 DEMO_TARGET=btcusdt-perp MM_STRATEGY=scalp MM_TRADING_ENABLED=true \
+  env DEMO_USER_ID=6 DEMO_TARGET=btcusdt-perp MM_STRATEGY=scalp MM_TRADING_ENABLED=true \
   SCALP_ORDER_SIZE=0.001 SCALP_MAX_POSITION=0.02 SCALP_HALF_SPREAD_BPS=0.5 \
   SCALP_TAKE_PROFIT_BPS=1.5 SCALP_STOP_LOSS_BPS=3.0 SCALP_MAX_HOLD_MS=5000 \
   SCALP_REFRESH_MS=200 SCALP_COOLDOWN_MS=500 SCALP_LEVERAGE=5 \
@@ -184,9 +184,7 @@ supervise delivery-mm delivery-mm.log \
 PIDS+=("$!")
 
 supervise trade-sim trade-sim.log \
-  env SIM_ASSETS=spot,perp,options,delivery \
-  SIM_SPOT_USER_ID=1001 SIM_PERP_USER_ID=1002 \
-  SIM_DELIVERY_USER_ID=1003 SIM_OPTIONS_USER_ID=4 SIM_TRADING_ENABLED=true \
+  env SIM_ASSETS=spot,perp,options,delivery SIM_USER_ID=5 SIM_TRADING_ENABLED=true \
   SIM_SPOT_SIZE=1 SIM_PERP_SIZE=0.001 SIM_PERP_LEVERAGE=5 \
   SIM_OPTIONS_EXPIRY_CUTOFF_SECS=300 \
   SIM_DELIVERY_SIZE=1 SIM_DELIVERY_LEVERAGE=5 \
@@ -196,14 +194,14 @@ supervise trade-sim trade-sim.log \
 PIDS+=("$!")
 
 supervise trade-sim-spyi trade-sim-spyi.log \
-  env SIM_REST_URL=http://127.0.0.1:8080 SIM_SPOT_USER_ID=1001 SIM_ASSETS=spot \
+  env SIM_REST_URL=http://127.0.0.1:8080 SIM_USER_ID=5 SIM_ASSETS=spot \
   SIM_TRADING_ENABLED=true SIM_SPOT_TARGET=spyiusd SIM_SPOT_SIZE=1 \
   SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
   ./target/debug/trade_sim &
 PIDS+=("$!")
 
 supervise trade-sim-xau trade-sim-xau.log \
-  env SIM_REST_URL=http://127.0.0.1:8080 SIM_SPOT_USER_ID=1001 SIM_ASSETS=spot \
+  env SIM_REST_URL=http://127.0.0.1:8080 SIM_USER_ID=5 SIM_ASSETS=spot \
   SIM_TRADING_ENABLED=true SIM_SPOT_TARGET=xauusd SIM_SPOT_SIZE=1 \
   SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
   ./target/debug/trade_sim &

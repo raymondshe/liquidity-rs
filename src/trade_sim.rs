@@ -108,18 +108,17 @@ struct SimConfig {
 impl SimConfig {
     fn from_env() -> Result<Self> {
         let assets = parse_assets(&env_or("SIM_ASSETS", DEFAULT_ASSET_LIST))?;
-        // Keep `SIM_USER_ID` as a legacy fallback when an asset-specific
-        // variable is unset; the per-product defaults are the current scheme.
+        // All simulator asset types use account 5 by default. Per-asset
+        // variables remain optional overrides; `SIM_USER_ID` also sets every
+        // asset whose specific variable is unset.
         let legacy_user_id = optional_u64_env("SIM_USER_ID")?;
-        let user_id = |name: &str, default: u64| -> Result<u64> {
-            Ok(optional_u64_env(name)?
-                .or(legacy_user_id)
-                .unwrap_or(default))
+        let user_id = |name: &str| -> Result<u64> {
+            Ok(optional_u64_env(name)?.or(legacy_user_id).unwrap_or(5))
         };
-        let spot_user_id = user_id("SIM_SPOT_USER_ID", 1001)?;
-        let perp_user_id = user_id("SIM_PERP_USER_ID", 1002)?;
-        let options_user_id = user_id("SIM_OPTIONS_USER_ID", 4)?;
-        let delivery_user_id = user_id("SIM_DELIVERY_USER_ID", 1003)?;
+        let spot_user_id = user_id("SIM_SPOT_USER_ID")?;
+        let perp_user_id = user_id("SIM_PERP_USER_ID")?;
+        let options_user_id = user_id("SIM_OPTIONS_USER_ID")?;
+        let delivery_user_id = user_id("SIM_DELIVERY_USER_ID")?;
         let config = Self {
             rest_url: env_or("SIM_REST_URL", "http://127.0.0.1:8080"),
             spot_user_id,
