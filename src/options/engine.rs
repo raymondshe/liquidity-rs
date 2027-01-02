@@ -316,6 +316,7 @@ struct Engine {
     underlying_price: Decimal,
     overview_symbol: Option<String>,
     cycles: u64,
+    last_summary_at: Option<Instant>,
     startup_sweep_done: bool,
     pending_cancels: Vec<Action>,
     place_backoff: HashMap<(String, Side), PlaceBackoff>,
@@ -341,6 +342,7 @@ impl Engine {
             underlying_price: Decimal::ZERO,
             overview_symbol: None,
             cycles: 0,
+            last_summary_at: None,
             startup_sweep_done: false,
             pending_cancels: Vec::new(),
             place_backoff: HashMap::new(),
@@ -1996,7 +1998,15 @@ impl Engine {
         let _ = self.execute_actions(actions).await;
     }
 
-    fn log_summary(&self, actions: usize) {
+    fn log_summary(&mut self, actions: usize) {
+        let now = Instant::now();
+        if self
+            .last_summary_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.last_summary_at = Some(now);
         let total = self.contracts.len();
         let trading = self
             .contracts

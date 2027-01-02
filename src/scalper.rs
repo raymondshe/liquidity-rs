@@ -297,6 +297,7 @@ pub struct PerpScalper {
     last_quote: Option<(Decimal, Decimal)>,
     last_mid: Option<Decimal>,
     recovery: RecoveryBackoff,
+    recovery_cancel_requested: bool,
     entry_bid: Option<ManagedOrder>,
     entry_ask: Option<ManagedOrder>,
     exit_order: Option<ManagedOrder>,
@@ -332,6 +333,7 @@ impl PerpScalper {
             last_quote: None,
             last_mid: (fallback_fair_price > Decimal::ZERO).then_some(fallback_fair_price),
             recovery,
+            recovery_cancel_requested: false,
             entry_bid: None,
             entry_ask: None,
             exit_order: None,
@@ -396,10 +398,12 @@ impl PerpScalper {
 
     fn begin_recovery(&mut self, reason: &str, cancel_orders: bool) {
         let (backoff, freshly_armed) = self.recovery.record_failure(Instant::now());
-        if !freshly_armed {
+        let should_cancel = cancel_orders && !self.recovery_cancel_requested;
+        if !freshly_armed && !should_cancel {
             return;
         }
-        if cancel_orders {
+        if should_cancel {
+            self.recovery_cancel_requested = true;
             log::error!(
                 "scalp venue halted ({reason}); cancelling resting orders for {}ms",
                 backoff.as_millis()
@@ -409,12 +413,17 @@ impl PerpScalper {
             {
                 log::warn!("scalp failed to cancel orders during recovery: {error}");
             }
-        } else {
+        } else if freshly_armed {
             log::warn!(
                 "scalp venue temporarily unavailable ({reason}); retrying in {}ms",
                 backoff.as_millis()
             );
         }
+    }
+
+    fn record_recovery_success(&mut self) {
+        self.recovery.record_success();
+        self.recovery_cancel_requested = false;
     }
 
     fn normalize_price(
@@ -598,7 +607,7 @@ impl PerpScalper {
                 submitted_at: Instant::now(),
             }),
         );
-        log::info!("scalp entry quote {side:?} {quantity} @ {price} id={client_order_id}");
+        log::debug!("scalp entry quote {side:?} {quantity} @ {price} id={client_order_id}");
         Ok(())
     }
 
@@ -674,7 +683,7 @@ impl PerpScalper {
         });
         self.exit_is_ioc = true;
         self.exit_submitted_at = Some(Instant::now());
-        log::info!(
+        log::debug!(
             "scalp exit {side:?} IOC reduce-only {quantity} @ {price} reason={} id={client_order_id}",
             trigger.as_str()
         );
@@ -723,7 +732,7 @@ impl PerpScalper {
         });
         self.exit_is_ioc = false;
         self.exit_submitted_at = Some(Instant::now());
-        log::info!(
+        log::debug!(
             "scalp take-profit quote {side:?} reduce-only {quantity} @ {price} id={client_order_id}"
         );
         Ok(())
@@ -907,7 +916,7 @@ impl PerpScalper {
         });
         if let Some(trigger) = trigger {
             if let Some(active) = self.exit_order {
-                log::info!(
+                log::debug!(
                     "scalp {} hit; cancelling passive exit {} before closing",
                     trigger.as_str(),
                     active.client_order_id
@@ -1090,7 +1099,7 @@ impl PerpScalper {
 nautilus_strategy!(PerpScalper, {
     fn on_order_accepted(&mut self, _event: OrderAccepted) {
         let attempts = self.recovery.attempts();
-        self.recovery.record_success();
+        self.record_recovery_success();
         if attempts > 0 {
             log::info!("scalp venue recovered after {attempts} failed attempt(s)");
         }
@@ -1118,7 +1127,7 @@ nautilus_strategy!(PerpScalper, {
             self.reject_backoff_until = Some(Instant::now() + Duration::from_millis(backoff_ms));
             return;
         }
-        log::warn!("scalp order rejected {}: {reason}", event.client_order_id);
+        log::debug!("scalp order rejected {}: {reason}", event.client_order_id);
         if is_retryable_venue_halt_reason(reason) {
             self.begin_recovery(reason, is_target_closed_reason(reason));
         } else {
@@ -1128,11 +1137,19 @@ nautilus_strategy!(PerpScalper, {
 
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
         let reason = event.reason.as_str();
-        log::warn!("scalp cancel rejected {}: {reason}", event.client_order_id);
         if is_vanished_order_reason(reason) {
+            log::debug!(
+                "scalp dropping vanished order {} after cancel rejected: {reason}",
+                event.client_order_id
+            );
             self.remove_order(event.client_order_id);
         } else if is_retryable_venue_halt_reason(reason) {
             self.begin_recovery(reason, is_target_closed_reason(reason));
+        } else {
+            log::debug!(
+                "scalp cancel rejected {}: {reason}; retrying on next refresh",
+                event.client_order_id
+            );
         }
     }
 
@@ -1272,6 +1289,7 @@ impl DataActor for PerpScalper {
             Duration::from_millis(self.config.recovery_initial_ms),
             Duration::from_millis(self.config.recovery_max_ms),
         );
+        self.recovery_cancel_requested = false;
         Ok(())
     }
 

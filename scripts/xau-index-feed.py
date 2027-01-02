@@ -31,6 +31,8 @@ from http.server import ThreadingHTTPServer
 LOG = logging.getLogger("xau-index")
 
 SYMBOL = "XAUUSD"
+FAILURE_GRACE_COUNT = 3
+FAILURE_GRACE_SECS = 5.0
 GOLD_API_URL = "https://api.gold-api.com/price/XAU"
 CNBC_URL = (
     "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/"
@@ -290,6 +292,8 @@ class QuoteState:
         self.healthy = False
         self.reason = "waiting for first external quote"
         self.timestamp_ms = int(time.time() * 1000)
+        self.consecutive_failures = 0
+        self.failure_since: float | None = None
 
     def record_success(self, price: Decimal, source: str) -> None:
         with self.lock:
@@ -299,11 +303,30 @@ class QuoteState:
             self.healthy = True
             self.reason = ""
             self.timestamp_ms = int(time.time() * 1000)
+            self.consecutive_failures = 0
+            self.failure_since = None
 
     def record_failure(self, error: str) -> None:
         with self.lock:
-            self.healthy = False
-            self.reason = error or "upstream quote unavailable"
+            now = time.monotonic()
+            self.consecutive_failures += 1
+            if self.failure_since is None:
+                self.failure_since = now
+            reason = error or "upstream quote unavailable"
+            if self.healthy:
+                # Tolerate a short upstream hiccup without flapping the
+                # public mark unhealthy; keep serving the last positive quote
+                # until the failure persists past both grace bounds.
+                if (
+                    self.consecutive_failures >= FAILURE_GRACE_COUNT
+                    or now - self.failure_since >= FAILURE_GRACE_SECS
+                ):
+                    self.healthy = False
+                    self.reason = reason
+                else:
+                    self.reason = ""
+            else:
+                self.reason = reason
 
     def mark_payload(self, instrument: int) -> dict:
         with self.lock:
@@ -375,6 +398,24 @@ def poll_loop(state: QuoteState, worker: FetchWorker, args) -> None:
         time.sleep(max(0.25, args.interval))
 
 
+class MarkHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        error = sys.exc_info()[1]
+        if isinstance(
+            error,
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError),
+        ):
+            LOG.debug(
+                "client %s disconnected during response: %s",
+                client_address,
+                error,
+            )
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "xau-index/1"
 
@@ -437,7 +478,7 @@ def main() -> None:
     state = QuoteState(fallback)
     worker = FetchWorker()
     threading.Thread(target=poll_loop, args=(state, worker, args), daemon=True).start()
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
+    server = MarkHTTPServer(("0.0.0.0", args.port), Handler)
     server.state = state  # type: ignore[attr-defined]
     LOG.info("serving XAU/USD mark source on 0.0.0.0:%s", args.port)
     try:

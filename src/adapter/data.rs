@@ -310,9 +310,15 @@ async fn process_market_data(
             }
             MarketDataEvent::MarkPrice(mark) => {
                 if mark.healthy == Some(false) {
-                    reference_price.clear();
+                    // Keep the last positive reference until its normal
+                    // staleness bound expires. A single transient unhealthy
+                    // frame during an upstream poll hiccup must not make the
+                    // maker fall back to the local book mid (which feeds back
+                    // on its own quotes). Disconnect still clears it.
                     if mark_healthy != Some(false) {
-                        log::warn!("venue mark price is unhealthy for {target}");
+                        log::warn!(
+                            "venue mark price is unhealthy for {target}; retaining last reference until it expires"
+                        );
                     } else {
                         log::debug!("venue mark price remains unhealthy for {target}");
                     }

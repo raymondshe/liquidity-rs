@@ -127,6 +127,15 @@ fn clear_pending_amend(state: &SharedState, client_order_id: &ClientOrderId, tok
     }
 }
 
+fn owns_pending_amend(state: &SharedState, client_order_id: &ClientOrderId, token: u64) -> bool {
+    state
+        .lock()
+        .expect("execution state poisoned")
+        .orders
+        .get(client_order_id)
+        .is_some_and(|context| context.amend_token == token && context.pending_amend)
+}
+
 pub struct DemoExecutionClient {
     core: ExecutionClientCore,
     config: DemoClientConfig,
@@ -328,19 +337,6 @@ impl DemoExecutionClient {
         write_queue: Arc<AsyncMutex<()>>,
     ) -> Result<()> {
         let client_order_id = context.client_order_id;
-        let (_queue_guard, _lock) =
-            match Self::acquire_write_access(&write_queue, &write_lock).await {
-                Ok(access) => access,
-                Err(error) => {
-                    Self::reject_submit(
-                        &state,
-                        &emitter,
-                        client_order_id,
-                        &format!("venue write lock unavailable: {error}"),
-                    );
-                    return Ok(());
-                }
-            };
         let request = NewLimitOrder {
             side: order_side_name(context.order.order_side())?.to_string(),
             price: context.current_price.to_string(),
@@ -353,7 +349,14 @@ impl DemoExecutionClient {
             maker_fee_rate: "0".to_string(),
             taker_fee_rate: "0".to_string(),
         };
-        let outcome = place_limit_with_reconcile(&http, request, derivative).await;
+        let outcome = place_limit_with_reconcile_serialized(
+            &http,
+            request,
+            derivative,
+            &write_queue,
+            &write_lock,
+        )
+        .await;
         apply_submit_outcome(
             &http,
             &emitter,
@@ -382,14 +385,6 @@ impl DemoExecutionClient {
                 Self::reject_submit(&state, &emitter, context.client_order_id, reason);
             }
         };
-        let (_queue_guard, _lock) =
-            match Self::acquire_write_access(&write_queue, &write_lock).await {
-                Ok(access) => access,
-                Err(error) => {
-                    reject_all(&format!("venue write lock unavailable: {error}"));
-                    return Ok(());
-                }
-            };
         let mut requests = Vec::with_capacity(contexts.len());
         for context in &contexts {
             let side = match order_side_name(context.order.order_side()) {
@@ -420,7 +415,21 @@ impl DemoExecutionClient {
             });
         }
 
-        let response = match http.place_batch(requests.clone()).await {
+        let batch_result = {
+            let (queue_guard, write_guard) =
+                match Self::acquire_write_access(&write_queue, &write_lock).await {
+                    Ok(access) => access,
+                    Err(error) => {
+                        reject_all(&format!("venue write lock unavailable: {error}"));
+                        return Ok(());
+                    }
+                };
+            let result = http.place_batch(requests.clone()).await;
+            drop(write_guard);
+            drop(queue_guard);
+            result
+        };
+        let response = match batch_result {
             Ok(response) => response,
             Err(VenueError::Api {
                 status, message, ..
@@ -441,8 +450,13 @@ impl DemoExecutionClient {
                     let http = &http;
                     let emitter = &emitter;
                     let state = &state;
+                    let queue = Arc::clone(&write_queue);
+                    let path = write_lock.clone();
                     futures.push(async move {
-                        let outcome = place_limit_with_reconcile(http, request, derivative).await;
+                        let outcome = place_limit_with_reconcile_serialized(
+                            http, request, derivative, &queue, &path,
+                        )
+                        .await;
                         apply_submit_outcome(
                             http,
                             emitter,
@@ -473,10 +487,18 @@ impl DemoExecutionClient {
                 let http = &http;
                 let emitter = &emitter;
                 let state = &state;
+                let queue = Arc::clone(&write_queue);
+                let path = write_lock.clone();
                 futures.push(async move {
-                    let outcome =
-                        reconcile_order_or_resubmit(http, &request, client_order_id, derivative)
-                            .await;
+                    let outcome = reconcile_order_or_resubmit_serialized(
+                        http,
+                        &request,
+                        client_order_id,
+                        derivative,
+                        &queue,
+                        &path,
+                    )
+                    .await;
                     apply_submit_outcome(
                         http,
                         emitter,
@@ -565,20 +587,8 @@ impl DemoExecutionClient {
         write_queue: Arc<AsyncMutex<()>>,
     ) -> Result<()> {
         let client_order_id = order.client_order_id();
-        let (_queue_guard, _lock) =
-            match Self::acquire_write_access(&write_queue, &write_lock).await {
-                Ok(access) => access,
-                Err(error) => {
-                    emitter.emit_order_cancel_rejected(
-                        &order,
-                        Some(venue_order_id),
-                        &format!("venue write lock unavailable: {error}"),
-                        get_atomic_clock_realtime().get_time_ns(),
-                        Some(causation_id),
-                    );
-                    return Ok(());
-                }
-            };
+        // A pending amend has already released the cross-process venue lease
+        // while it polls its intent; wait here without blocking other orders.
         let (pending_amend, amend_intent_id, current_sequence) = {
             let state = state.lock().expect("execution state poisoned");
             let context = state.orders.get(&client_order_id);
@@ -596,30 +606,45 @@ impl DemoExecutionClient {
         }
         let (side, price, latest_venue_order_id) = {
             let state = state.lock().expect("execution state poisoned");
-            let context = state.orders.get(&client_order_id);
+            let Some(context) = state.orders.get(&client_order_id) else {
+                // The order became terminal while waiting; its terminal event
+                // already settled the local cancellation.
+                return Ok(());
+            };
             (
-                order_side_name(
-                    context.map_or(order.order_side(), |context| context.order.order_side()),
-                )?
-                .to_string(),
-                context
-                    .map(|context| context.current_price)
-                    .or_else(|| order.price().map(|price| price.as_decimal()))
-                    .unwrap_or_default()
-                    .to_string(),
-                context.and_then(|context| context.venue_order_id),
+                order_side_name(context.order.order_side())?.to_string(),
+                context.current_price.to_string(),
+                context.venue_order_id,
             )
         };
         let venue_order_id = latest_venue_order_id.unwrap_or(venue_order_id);
-        let response = match http
+        let (queue_guard, write_guard) =
+            match Self::acquire_write_access(&write_queue, &write_lock).await {
+                Ok(access) => access,
+                Err(error) => {
+                    emitter.emit_order_cancel_rejected(
+                        &order,
+                        Some(venue_order_id),
+                        &format!("venue write lock unavailable: {error}"),
+                        get_atomic_clock_realtime().get_time_ns(),
+                        Some(causation_id),
+                    );
+                    return Ok(());
+                }
+            };
+        let cancel_result = http
             .cancel(
                 &side,
                 &price,
                 venue_order_id.as_str().parse()?,
                 format!("mm-cancel-{}", UUID4::new()),
             )
-            .await
-        {
+            .await;
+        // Only the venue write needs the cross-process lease; polling the
+        // cancel intent is a read.
+        drop(write_guard);
+        drop(queue_guard);
+        let response = match cancel_result {
             Ok(response) => response,
             Err(VenueError::Api { message, .. }) if missing_ledger_intent(&message) => {
                 forget_vanished_order(&state, &emitter, &order, venue_order_id, &message);
@@ -1043,18 +1068,8 @@ impl ExecutionClient for DemoExecutionClient {
         let write_queue = self.write_queue.clone();
         self.spawn_task("cancel_all_orders", async move {
             for context in orders {
-                let (_queue_guard, _lock) = match DemoExecutionClient::acquire_write_access(
-                    &write_queue,
-                    &write_lock,
-                )
-                .await
-                {
-                    Ok(access) => access,
-                    Err(error) => {
-                        log::warn!("cancel-all venue write lock unavailable: {error}");
-                        continue;
-                    }
-                };
+                // Submit and amend intents can outlive their 202 response;
+                // wait for them without holding the cross-process venue lease.
                 let venue_order_id = match context.venue_order_id {
                     Some(venue_order_id) => venue_order_id,
                     None => {
@@ -1083,25 +1098,41 @@ impl ExecutionClient for DemoExecutionClient {
                     )
                     .await;
                 }
-                let (price, latest_venue_order_id) = {
+                let (side, price, latest_venue_order_id) = {
                     let state = state.lock().expect("execution state poisoned");
-                    state
-                        .orders
-                        .get(&context.client_order_id)
-                        .map_or((context.current_price, context.venue_order_id), |context| {
-                            (context.current_price, context.venue_order_id)
-                        })
+                    let Some(context) = state.orders.get(&context.client_order_id) else {
+                        continue;
+                    };
+                    (
+                        order_side_name(context.order.order_side())?.to_string(),
+                        context.current_price,
+                        context.venue_order_id,
+                    )
                 };
                 let venue_order_id = latest_venue_order_id.unwrap_or(venue_order_id);
-                let response = http
+                let (queue_guard, write_guard) = match DemoExecutionClient::acquire_write_access(
+                    &write_queue,
+                    &write_lock,
+                )
+                .await
+                {
+                    Ok(access) => access,
+                    Err(error) => {
+                        log::warn!("cancel-all venue write lock unavailable: {error}");
+                        continue;
+                    }
+                };
+                let cancel_result = http
                     .cancel(
-                        order_side_name(context.order.order_side())?,
+                        &side,
                         &price.to_string(),
                         venue_order_id.as_str().parse()?,
                         format!("mm-cancel-all-{}", UUID4::new()),
                     )
                     .await;
-                match response {
+                drop(write_guard);
+                drop(queue_guard);
+                match cancel_result {
                     Ok(response) => {
                         if let Some(reason) = response.rejection_reason()
                             && !response.is_pending()
@@ -1242,23 +1273,31 @@ impl ExecutionClient for DemoExecutionClient {
                 match DemoExecutionClient::acquire_write_access(&write_queue, &write_lock).await {
                     Ok(access) => access,
                     Err(error) => {
-                        clear_pending_amend(&state, &cmd.client_order_id, token);
-                        emitter.emit_order_modify_rejected(
-                            &order,
-                            Some(latest_venue_order_id),
-                            &format!("venue write lock unavailable: {error}"),
-                            get_atomic_clock_realtime().get_time_ns(),
-                            Some(cmd.command_id),
-                        );
+                        if owns_pending_amend(&state, &cmd.client_order_id, token) {
+                            clear_pending_amend(&state, &cmd.client_order_id, token);
+                            emitter.emit_order_modify_rejected(
+                                &order,
+                                Some(latest_venue_order_id),
+                                &format!("venue write lock unavailable: {error}"),
+                                get_atomic_clock_realtime().get_time_ns(),
+                                Some(cmd.command_id),
+                            );
+                        }
                         return Ok(());
                     }
                 };
             let (current_price, current_total, filled_quantity) = {
                 let state = state.lock().expect("execution state poisoned");
                 let Some(context) = state.orders.get(&cmd.client_order_id) else {
+                    // Missing context means the order already reached a
+                    // terminal state and its terminal event cleared any
+                    // pending Nautilus command.
                     return Ok(());
                 };
                 if context.amend_token != token || !context.pending_amend {
+                    // A newer amend took over, or the event poller already
+                    // applied/rejected this one. That path emitted its own
+                    // transition; do not emit a mismatched second rejection.
                     return Ok(());
                 }
                 (
@@ -1312,25 +1351,46 @@ impl ExecutionClient for DemoExecutionClient {
                 let mut state = state.lock().expect("execution state poisoned");
                 if let Some(context) = state.orders.get_mut(&cmd.client_order_id)
                     && context.amend_token == token
+                    && context.pending_amend
                 {
                     context.amend_intent_id = Some(intent_id.to_string());
                 }
             }
+            // The venue write is complete once the amend POST returned.
+            // Release the cross-process lease before polling the intent or
+            // waiting for the local event poller; those are reads and must
+            // not block other orders during a slow venue.
+            drop(write_guard);
+            drop(queue_guard);
             let intent = match pending_intent_id.as_deref() {
                 Some(intent_id) => {
                     let previous_sequence = latest_venue_order_id.as_str().parse().ok();
-                    wait_for_intent(&http, intent_id, IntentOperation::Amend, previous_sequence)
-                        .await
-                        .ok()
+                    match wait_for_intent(
+                        &http,
+                        intent_id,
+                        IntentOperation::Amend,
+                        previous_sequence,
+                    )
+                    .await
+                    {
+                        Ok(intent) => Some(intent),
+                        Err(error) => {
+                            if owns_pending_amend(&state, &cmd.client_order_id, token) {
+                                clear_pending_amend(&state, &cmd.client_order_id, token);
+                                emitter.emit_order_modify_rejected(
+                                    &order,
+                                    Some(latest_venue_order_id),
+                                    &format!("amend intent {intent_id} unresolved: {error}"),
+                                    get_atomic_clock_realtime().get_time_ns(),
+                                    Some(cmd.command_id),
+                                );
+                            }
+                            return Ok(());
+                        }
+                    }
                 }
                 None => None,
             };
-            // The engine write and ledger bind are settled once the intent is
-            // complete. Release the cross-process venue lease before waiting
-            // for the local event poller or resolving a sequence from the
-            // venue book; those are reads and must not block other orders.
-            drop(write_guard);
-            drop(queue_guard);
             let mut resolved_sequence = None;
             if let Some(intent) = &intent
                 && intent.amend.is_none()
@@ -1367,19 +1427,25 @@ impl ExecutionClient for DemoExecutionClient {
                     .remove(&expected);
             }
             // A newer amend command may have superseded this task while it was
-            // waiting for the venue. Leave the newer task's state untouched.
-            {
-                let state_guard = state.lock().expect("execution state poisoned");
-                if state_guard
-                    .orders
-                    .get(&cmd.client_order_id)
-                    .is_none_or(|context| context.amend_token != token)
-                {
-                    return Ok(());
-                }
+            // waiting for the venue, or the event poller may have settled the
+            // amend. Both paths already emitted the order transition; leave
+            // their state untouched.
+            if !owns_pending_amend(&state, &cmd.client_order_id, token) {
+                return Ok(());
             }
             match response {
                 Ok(response) => {
+                    if response.is_pending() && pending_intent_id.is_none() {
+                        clear_pending_amend(&state, &cmd.client_order_id, token);
+                        emitter.emit_order_modify_rejected(
+                            &order,
+                            Some(latest_venue_order_id),
+                            "amend pending response had no intent id",
+                            get_atomic_clock_realtime().get_time_ns(),
+                            Some(cmd.command_id),
+                        );
+                        return Ok(());
+                    }
                     if let Some(reason) = response.rejection_reason()
                         && !response.is_pending()
                     {
@@ -1419,11 +1485,16 @@ impl ExecutionClient for DemoExecutionClient {
                                 Some("rejected" | "failed" | "error")
                             ))
                     {
+                        let reason = intent
+                            .amend
+                            .as_deref()
+                            .filter(|value| matches!(*value, "rejected" | "failed" | "error"))
+                            .unwrap_or(intent.state.as_str());
                         clear_pending_amend(&state, &cmd.client_order_id, token);
                         emitter.emit_order_modify_rejected(
                             &order,
                             Some(latest_venue_order_id),
-                            "amend was rejected by the venue",
+                            &format!("amend was rejected by the venue: {reason}"),
                             get_atomic_clock_realtime().get_time_ns(),
                             Some(cmd.command_id),
                         );
@@ -1442,6 +1513,7 @@ impl ExecutionClient for DemoExecutionClient {
                         .is_some_and(|context| {
                             context.venue_order_id == Some(new_venue_id)
                                 && context.current_price == requested_price.as_decimal()
+                                && context.current_quantity == desired_total
                         });
                     clear_pending_amend(&state, &cmd.client_order_id, token);
                     if already_applied {
@@ -2078,13 +2150,30 @@ async fn lookup_order_outcome(
     }
 }
 
-async fn place_limit_with_reconcile(
+async fn place_limit_with_reconcile_serialized(
     http: &DemoHttpClient,
     request: NewLimitOrder,
     derivative: bool,
+    write_queue: &Arc<AsyncMutex<()>>,
+    write_lock: &Option<PathBuf>,
 ) -> SubmitOutcome {
     let client_order_id = request.client_order_id.clone();
-    match http.place_limit(request.clone()).await {
+    let write_result = {
+        let (queue_guard, write_guard) =
+            match DemoExecutionClient::acquire_write_access(write_queue, write_lock).await {
+                Ok(access) => access,
+                Err(error) => {
+                    return SubmitOutcome::Rejected(format!(
+                        "venue write lock unavailable: {error}"
+                    ));
+                }
+            };
+        let result = http.place_limit(request.clone()).await;
+        drop(write_guard);
+        drop(queue_guard);
+        result
+    };
+    match write_result {
         Ok(response) => return SubmitOutcome::Response(response),
         Err(error) => {
             if let Some(reason) = explicit_submit_rejection(&error) {
@@ -2095,20 +2184,24 @@ async fn place_limit_with_reconcile(
             );
         }
     }
-    reconcile_order_or_resubmit(
+    reconcile_order_or_resubmit_serialized(
         http,
         &request,
         ClientOrderId::from(client_order_id.as_str()),
         derivative,
+        write_queue,
+        write_lock,
     )
     .await
 }
 
-async fn reconcile_order_or_resubmit(
+async fn reconcile_order_or_resubmit_serialized(
     http: &DemoHttpClient,
     request: &NewLimitOrder,
     client_order_id: ClientOrderId,
     derivative: bool,
+    write_queue: &Arc<AsyncMutex<()>>,
+    write_lock: &Option<PathBuf>,
 ) -> SubmitOutcome {
     let client_id = client_order_id.to_string();
     let deadline = Instant::now() + AMBIGUOUS_SUBMIT_RECONCILE_TIMEOUT;
@@ -2126,7 +2219,20 @@ async fn reconcile_order_or_resubmit(
             return SubmitOutcome::Unresolved(reason);
         }
         tokio::time::sleep(AMBIGUOUS_SUBMIT_POLL_INTERVAL).await;
-        match http.place_limit(request.clone()).await {
+        let write_result =
+            match DemoExecutionClient::acquire_write_access(write_queue, write_lock).await {
+                Ok((queue_guard, write_guard)) => {
+                    let result = http.place_limit(request.clone()).await;
+                    drop(write_guard);
+                    drop(queue_guard);
+                    result
+                }
+                Err(error) => {
+                    last_error = format!("venue write lock unavailable: {error}");
+                    continue;
+                }
+            };
+        match write_result {
             Ok(response) => return SubmitOutcome::Response(response),
             Err(error) => {
                 if let Some(reason) = explicit_submit_rejection(&error) {
@@ -2141,6 +2247,16 @@ async fn reconcile_order_or_resubmit(
             }
         }
     }
+}
+
+#[cfg(test)]
+async fn place_limit_with_reconcile(
+    http: &DemoHttpClient,
+    request: NewLimitOrder,
+    derivative: bool,
+) -> SubmitOutcome {
+    let queue = Arc::new(AsyncMutex::new(()));
+    place_limit_with_reconcile_serialized(http, request, derivative, &queue, &None).await
 }
 
 async fn finish_pending_intent(
@@ -3347,14 +3463,197 @@ fn time_in_force_name(tif: TimeInForce) -> Result<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
     use pretty_assertions::assert_eq;
     use rust_decimal_macros::dec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use nautilus_model::events::OrderEventAny;
+    use nautilus_common::cache::Cache;
+    use nautilus_model::{
+        events::{OrderAccepted, OrderEventAny},
+        identifiers::{StrategyId, TraderId},
+        orders::OrderTestBuilder,
+    };
 
     use super::*;
-    use crate::venue::model::{Balance, WriteResponse};
+    use crate::{
+        config::VenueConfig,
+        venue::model::{Balance, WriteResponse},
+    };
+
+    #[tokio::test]
+    async fn pending_amend_intent_timeout_rejects_visibly_instead_of_emitting_updated() {
+        // Mirrors the stuck PendingUpdate case: a 202 pending_amend response
+        // whose intent status cannot be read must clear local pending state
+        // and emit OrderModifyRejected for the command, never OrderUpdated.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 16_384];
+                let read = stream.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let (status, body) = if request.starts_with("POST /api/v1/orders/amend") {
+                    (
+                        "202 Accepted",
+                        r#"{"intent_id":"intent-stuck","state":"pending_amend"}"#,
+                    )
+                } else {
+                    ("500 Internal Server Error", "intent status unavailable")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let trader_id = TraderId::from("TESTER-001");
+        let strategy_id = StrategyId::from("PERP_MM-001");
+        let instrument_id = InstrumentId::from("BTCUSDT-PERP.MATCHENGINE");
+        let account_id = AccountId::from("MATCHENGINE-001");
+        let client_order_id = ClientOrderId::from("O-TEST-MODIFY-STUCK");
+        let venue_order_id = VenueOrderId::from("42");
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from("0.0100"))
+            .submit(true)
+            .build();
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                trader_id,
+                strategy_id,
+                instrument_id,
+                client_order_id,
+                venue_order_id,
+                account_id,
+                UUID4::new(),
+                now,
+                now,
+                false,
+            )))
+            .unwrap();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        let core = ExecutionClientCore::new(
+            trader_id,
+            ClientId::from("TESTER-001"),
+            *MATCHENGINE_VENUE,
+            OmsType::Netting,
+            account_id,
+            AccountType::Margin,
+            None,
+            cache,
+        );
+        let config = DemoClientConfig::new(
+            VenueConfig {
+                rest_url: format!("http://{addr}"),
+                ws_url: "ws://127.0.0.1:1".into(),
+                target: "btcusdt-perp".into(),
+                user_id: 6,
+            },
+            true,
+            true,
+        );
+        let http = DemoHttpClient::new(&format!("http://{addr}"), "btcusdt-perp", 6).unwrap();
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            trader_id,
+            account_id,
+            AccountType::Margin,
+            None,
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        let state = Arc::new(Mutex::new(ExecutionState {
+            base_currency: Some(Currency::from("BTC")),
+            quote_currency: Some(Currency::from("USDT")),
+            ..Default::default()
+        }));
+        state.lock().unwrap().orders.insert(
+            client_order_id,
+            OrderContext {
+                order,
+                client_order_id,
+                venue_order_id: Some(venue_order_id),
+                intent_id: None,
+                amend_intent_id: None,
+                current_price: dec!(100),
+                current_quantity: dec!(0.0100),
+                filled_quantity: dec!(0.0006),
+                accepted: true,
+                pending_amend: false,
+                amend_token: 0,
+                amend_base_sequence: None,
+                last_event_id: None,
+                updated_at: Instant::now(),
+            },
+        );
+        let client = DemoExecutionClient {
+            core,
+            config,
+            http,
+            emitter,
+            state: Arc::clone(&state),
+            write_lock: None,
+            write_queue: Arc::new(AsyncMutex::new(())),
+            shutdown: None,
+            poll_task: None,
+            stream_task: None,
+        };
+        let command_id = UUID4::new();
+        client
+            .modify_order(ModifyOrder::new(
+                trader_id,
+                Some(ClientId::from("TESTER-001")),
+                strategy_id,
+                instrument_id,
+                client_order_id,
+                Some(venue_order_id),
+                None,
+                Some(Price::from("101.00")),
+                None,
+                command_id,
+                get_atomic_clock_realtime().get_time_ns(),
+                None,
+                None,
+            ))
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("modify task should settle promptly")
+            .expect("event channel closed");
+        match event {
+            ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) => {
+                assert_eq!(event.client_order_id, client_order_id);
+                assert_eq!(event.causation_id, Some(command_id));
+                assert!(event.reason.contains("unresolved"), "{}", event.reason);
+            }
+            other => panic!("expected ModifyRejected, got {other:?}"),
+        }
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .orders
+                .get(&client_order_id)
+                .unwrap()
+                .pending_amend
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn pending_write_response_is_not_a_rejection() {

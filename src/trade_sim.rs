@@ -31,6 +31,8 @@ use crate::{
 const DEFAULT_ASSET_LIST: &str = "spot,perp,options,delivery";
 // Covers one slow maker write (HTTP timeout plus intent wait).
 const TRADE_SIM_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+const SPOT_MAKER_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Asset {
@@ -763,6 +765,21 @@ fn is_filled_state(state: &str) -> bool {
     normalized_state(state).contains("filled")
 }
 
+fn is_pending_state(state: &str) -> bool {
+    let normalized = normalized_state(state);
+    normalized.starts_with("pending") || matches!(normalized.as_str(), "new" | "accepted" | "open")
+}
+
+fn is_mark_unhealthy_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("mark is unhealthy")
+        || message.contains("mark is older")
+        || message.contains("mark is stale")
+        || message.contains("mark is unavailable")
+        || message.contains("mark unavailable")
+        || message.contains("mark_unhealthy")
+}
+
 fn symbol_matches_underlying(symbol: &str, symbol_underlying: &str, underlying: &str) -> bool {
     let prefix = format!("{underlying}-");
     symbol.starts_with(&prefix)
@@ -1420,7 +1437,7 @@ impl Bff {
         price: Decimal,
         quantity: Decimal,
         client_order_id: String,
-    ) -> Result<(String, Option<u64>)> {
+    ) -> Result<SpotMakerPlacement> {
         let body = json!({
             "side": side.as_str(),
             "user_id": config.user_id,
@@ -1461,15 +1478,27 @@ impl Bff {
             .and_then(Value::as_u64)
             .or_else(|| response.get("sequence").and_then(Value::as_u64));
         let Some(status_path) = status_path else {
-            return Ok((state, sequence));
+            return Ok(SpotMakerPlacement {
+                state,
+                sequence,
+                status_path: None,
+            });
         };
         let deadline = Instant::now() + Duration::from_millis(config.order_wait_ms);
         while Instant::now() < deadline {
             if state.eq_ignore_ascii_case("open") && sequence.is_some() {
-                return Ok((state, sequence));
+                return Ok(SpotMakerPlacement {
+                    state,
+                    sequence,
+                    status_path: Some(status_path),
+                });
             }
             if is_terminal_state(&state) {
-                return Ok((state, sequence));
+                return Ok(SpotMakerPlacement {
+                    state,
+                    sequence,
+                    status_path: Some(status_path),
+                });
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
             match self.get_value(&status_path, &[]).await {
@@ -1484,7 +1513,11 @@ impl Bff {
                 Err(error) => debug!("maker status poll {status_path}: {error}"),
             }
         }
-        Ok((state, sequence))
+        Ok(SpotMakerPlacement {
+            state,
+            sequence,
+            status_path: Some(status_path),
+        })
     }
 
     async fn cancel_order(
@@ -1664,11 +1697,26 @@ struct Stats {
     errors: u64,
 }
 
+struct SpotMakerPlacement {
+    state: String,
+    sequence: Option<u64>,
+    status_path: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingSpotMaker {
+    status_path: String,
+    side: Side,
+    price: Decimal,
+    started_at: Instant,
+}
+
 struct Simulator {
     config: SimConfig,
     bff: Bff,
     seq: u64,
     spot_next: Side,
+    pending_spot_maker: Option<PendingSpotMaker>,
     perp_next: Side,
     options_contracts: Vec<SimOptionContract>,
     options_cursor: usize,
@@ -1687,6 +1735,7 @@ struct Simulator {
     last_delivery_refresh: Instant,
     last_delivery_fund_check: Instant,
     stats: Stats,
+    last_summary_at: Option<Instant>,
     cycle: u64,
 }
 
@@ -1709,6 +1758,7 @@ impl Simulator {
             bff,
             seq: 0,
             spot_next: Side::Buy,
+            pending_spot_maker: None,
             perp_next: Side::Buy,
             options_contracts: Vec::new(),
             options_cursor: 0,
@@ -1727,6 +1777,7 @@ impl Simulator {
             last_delivery_refresh: Instant::now() - Duration::from_secs(3600),
             last_delivery_fund_check: Instant::now(),
             stats: Stats::default(),
+            last_summary_at: None,
             cycle: 0,
         }
     }
@@ -2164,7 +2215,11 @@ impl Simulator {
             }
             self.trade_delivery().await;
         }
-        if self.cycle.is_multiple_of(10) {
+        if self
+            .last_summary_at
+            .is_none_or(|at| at.elapsed() >= SUMMARY_INTERVAL)
+        {
+            self.last_summary_at = Some(Instant::now());
             info!(
                 "trade sim summary: placed={} filled={} skipped={} errors={} options_contracts={} delivery_targets={}",
                 self.stats.placed,
@@ -2178,7 +2233,117 @@ impl Simulator {
         self.cycle += 1;
     }
 
+    async fn poll_pending_spot_maker(&mut self) -> bool {
+        let Some(pending) = self.pending_spot_maker.clone() else {
+            return false;
+        };
+        let config = self.config.clone();
+        match self.bff.get_value(&pending.status_path, &[]).await {
+            Ok(status) => {
+                let state = status
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let normalized = normalized_state(&state);
+                let sequence = status.get("engine_sequence").and_then(Value::as_u64);
+                if is_terminal_state(&state) {
+                    debug!(
+                        "trade sim spot maker {} @ {} settled: {state}",
+                        pending.side.as_str(),
+                        fmt_decimal(pending.price),
+                    );
+                    self.pending_spot_maker = None;
+                    self.stats.skipped += 1;
+                    return true;
+                }
+                if normalized == "open" {
+                    if let Some(sequence) = sequence {
+                        match self
+                            .bff
+                            .cancel_order(
+                                config.user_id,
+                                &config.spot_target,
+                                pending.side.as_str(),
+                                &fmt_decimal(pending.price),
+                                sequence,
+                            )
+                            .await
+                        {
+                            Ok(()) => debug!(
+                                "trade sim spot pending maker {} @ {} opened; cancelled seq={sequence}",
+                                pending.side.as_str(),
+                                fmt_decimal(pending.price),
+                            ),
+                            Err(error) => debug!(
+                                "trade sim spot pending maker {} @ {} cleanup failed: {error}",
+                                pending.side.as_str(),
+                                fmt_decimal(pending.price),
+                            ),
+                        }
+                        self.pending_spot_maker = None;
+                    } else if pending.started_at.elapsed() >= SPOT_MAKER_PENDING_TIMEOUT {
+                        debug!(
+                            "trade sim spot pending maker {} @ {} stayed open without a sequence for {}s; dropping tracking",
+                            pending.side.as_str(),
+                            fmt_decimal(pending.price),
+                            SPOT_MAKER_PENDING_TIMEOUT.as_secs(),
+                        );
+                        self.pending_spot_maker = None;
+                    } else {
+                        debug!(
+                            "trade sim spot pending maker {} @ {} reports open without a sequence; polling again",
+                            pending.side.as_str(),
+                            fmt_decimal(pending.price),
+                        );
+                    }
+                    self.stats.skipped += 1;
+                    return true;
+                }
+                if pending.started_at.elapsed() >= SPOT_MAKER_PENDING_TIMEOUT {
+                    debug!(
+                        "trade sim spot pending maker {} @ {} still {state} after {}s; dropping tracking",
+                        pending.side.as_str(),
+                        fmt_decimal(pending.price),
+                        SPOT_MAKER_PENDING_TIMEOUT.as_secs(),
+                    );
+                    self.pending_spot_maker = None;
+                    self.stats.skipped += 1;
+                    return true;
+                }
+                debug!(
+                    "trade sim spot pending maker {} @ {} still {state}; polling again next cycle",
+                    pending.side.as_str(),
+                    fmt_decimal(pending.price),
+                );
+                self.stats.skipped += 1;
+                true
+            }
+            Err(error) => {
+                if pending.started_at.elapsed() >= SPOT_MAKER_PENDING_TIMEOUT {
+                    debug!(
+                        "trade sim spot pending maker {} @ {} status poll timed out: {error}",
+                        pending.side.as_str(),
+                        fmt_decimal(pending.price),
+                    );
+                    self.pending_spot_maker = None;
+                } else {
+                    debug!(
+                        "trade sim spot pending maker {} @ {} status poll failed: {error}",
+                        pending.side.as_str(),
+                        fmt_decimal(pending.price),
+                    );
+                }
+                self.stats.skipped += 1;
+                true
+            }
+        }
+    }
+
     async fn trade_spot(&mut self) {
+        if self.poll_pending_spot_maker().await {
+            return;
+        }
         if !self.asset_ready(Asset::Spot) {
             return;
         }
@@ -2263,6 +2428,16 @@ impl Simulator {
         {
             Ok(maker) => maker,
             Err(error) => {
+                if is_mark_unhealthy_error(&error.to_string()) {
+                    self.stats.skipped += 1;
+                    debug!(
+                        "trade sim spot maker {} {} @ {} skipped: mark unavailable ({error})",
+                        plan.side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                    return;
+                }
                 self.asset_failure(Asset::Spot);
                 self.stats.errors += 1;
                 warn!(
@@ -2274,8 +2449,41 @@ impl Simulator {
                 return;
             }
         };
-        let (maker_state, maker_sequence) = maker;
-        if normalized_state(&maker_state) != "open" && !is_filled_state(&maker_state) {
+        let SpotMakerPlacement {
+            state: maker_state,
+            sequence: maker_sequence,
+            status_path,
+        } = maker;
+        let normalized_maker = normalized_state(&maker_state);
+        let maker_ready = (normalized_maker == "open" && maker_sequence.is_some())
+            || is_filled_state(&maker_state);
+        if !maker_ready {
+            if is_pending_state(&maker_state) {
+                if let Some(status_path) = status_path {
+                    self.pending_spot_maker = Some(PendingSpotMaker {
+                        status_path,
+                        side: plan.side,
+                        price: plan.price,
+                        started_at: Instant::now(),
+                    });
+                    self.stats.skipped += 1;
+                    debug!(
+                        "trade sim spot maker {} {} @ {} still {maker_state}; polling before retrying",
+                        plan.side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                } else {
+                    self.stats.skipped += 1;
+                    debug!(
+                        "trade sim spot maker {} {} @ {} still {maker_state}; retrying next cycle",
+                        plan.side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                }
+                return;
+            }
             self.asset_failure(Asset::Spot);
             self.stats.errors += 1;
             warn!(
@@ -2324,7 +2532,7 @@ impl Simulator {
                     } else {
                         self.stats.placed += 1;
                     }
-                    info!(
+                    debug!(
                         "trade sim spot {} {} {} @ {} maker={} (bid={} ask={}) -> {state}",
                         config.spot_target,
                         taker_side.as_str(),
@@ -2338,15 +2546,26 @@ impl Simulator {
                 }
             }
             Err(error) => {
-                self.asset_failure(Asset::Spot);
-                self.stats.errors += 1;
-                warn!(
-                    "trade sim spot {} {} {} @ {} failed: {error}",
-                    config.spot_target,
-                    taker_side.as_str(),
-                    fmt_decimal(plan.quantity),
-                    fmt_decimal(plan.price)
-                );
+                if is_mark_unhealthy_error(&error.to_string()) {
+                    self.stats.skipped += 1;
+                    debug!(
+                        "trade sim spot {} {} {} @ {} skipped: mark unavailable ({error})",
+                        config.spot_target,
+                        taker_side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                } else {
+                    self.asset_failure(Asset::Spot);
+                    self.stats.errors += 1;
+                    warn!(
+                        "trade sim spot {} {} {} @ {} failed: {error}",
+                        config.spot_target,
+                        taker_side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                }
                 false
             }
         };
@@ -2822,7 +3041,7 @@ impl Simulator {
                 } else {
                     self.stats.placed += 1;
                 }
-                info!(
+                debug!(
                     "trade sim {asset} {symbol} {} {} @ {} reduce_only={} (bid={} ask={}) -> {state}",
                     plan.side.as_str(),
                     fmt_decimal(plan.quantity),
@@ -2834,6 +3053,16 @@ impl Simulator {
                 TradeOutcome::Filled
             }
             Err(error) => {
+                if is_mark_unhealthy_error(&error.to_string()) {
+                    self.stats.skipped += 1;
+                    debug!(
+                        "trade sim {asset} {symbol} {} {} @ {} skipped: mark unavailable ({error})",
+                        plan.side.as_str(),
+                        fmt_decimal(plan.quantity),
+                        fmt_decimal(plan.price)
+                    );
+                    return TradeOutcome::Unfilled;
+                }
                 self.stats.errors += 1;
                 warn!(
                     "trade sim {asset} {symbol} {} {} @ {} failed: {error}",
@@ -3080,6 +3309,19 @@ mod tests {
             "BFF error (400 Bad Request): options rejected: contract_not_trading (options_contract_not_trading)"
         ));
         assert!(!is_contract_not_trading_error("BFF error: stale_risk"));
+        assert!(is_pending_state("pending_submit"));
+        assert!(is_pending_state("Pending"));
+        assert!(is_pending_state("open"));
+        assert!(!is_pending_state("rejected"));
+        assert!(is_mark_unhealthy_error(
+            "BFF error (503 Service Unavailable): perp mark is unhealthy, new risk is halted: source quorum 1 < 2"
+        ));
+        assert!(is_mark_unhealthy_error(
+            "BFF error (503 Service Unavailable): delivery mark is unhealthy, new risk is halted: binance fetch failed"
+        ));
+        assert!(!is_mark_unhealthy_error(
+            "BFF error (502 Bad Gateway): <html>"
+        ));
     }
 
     #[test]

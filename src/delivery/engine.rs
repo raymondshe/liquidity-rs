@@ -387,6 +387,7 @@ struct TargetRuntime {
     last_warn: Option<Instant>,
     suppressed_warns: u64,
     last_summary: Option<String>,
+    last_summary_log: Option<Instant>,
     last_mark: Option<Decimal>,
     last_mark_at: Option<Instant>,
     last_mark_warn: Option<Instant>,
@@ -1201,24 +1202,36 @@ impl DeliveryMarketMaker {
                 ladder_summary(&stats.asks),
             )
         });
-        let changed = self
-            .runtimes
-            .get(target)
-            .is_none_or(|runtime| runtime.last_summary != summary);
-        if changed || stats.actions > 0 || self.cycles.is_multiple_of(10) {
-            if let Some(summary) = &summary {
-                log::info!(
-                    "delivery ladder {summary} actions={} trading_enabled={}",
-                    stats.actions,
-                    self.config.trading_enabled
-                );
+        let (changed, due) = {
+            let runtime = self.runtimes.entry(target.to_string()).or_default();
+            let changed = runtime.last_summary != summary;
+            if changed {
+                runtime.last_summary = summary.clone();
             }
-            if let Some(runtime) = self.runtimes.get_mut(target) {
-                runtime.last_summary = summary;
-            } else {
-                let runtime = self.runtimes.entry(target.to_string()).or_default();
-                runtime.last_summary = summary;
+            let due = runtime
+                .last_summary_log
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
+            if due {
+                runtime.last_summary_log = Some(Instant::now());
             }
+            (changed, due)
+        };
+        let Some(summary) = &summary else {
+            return;
+        };
+        if changed && !due {
+            log::debug!(
+                "delivery ladder {summary} actions={} trading_enabled={}",
+                stats.actions,
+                self.config.trading_enabled
+            );
+        }
+        if due {
+            log::info!(
+                "delivery ladder {summary} actions={} trading_enabled={}",
+                stats.actions,
+                self.config.trading_enabled
+            );
         }
     }
 
@@ -1618,7 +1631,7 @@ impl DeliveryMarketMaker {
                                     ));
                                 }
                                 self.cache_remove_order(target, order.sequence);
-                                log::info!(
+                                log::debug!(
                                     "delivery {target} cancelled extra {} order seq={} @ {}",
                                     side.as_str(),
                                     order.sequence,
@@ -1682,7 +1695,7 @@ impl DeliveryMarketMaker {
                             sequence,
                         });
                     }
-                    log::info!(
+                    log::debug!(
                         "delivery {target} placed {} level={} {} @ {} seq={}",
                         side.as_str(),
                         level + 1,
@@ -1933,7 +1946,7 @@ impl DeliveryMarketMaker {
                     state.live = None;
                 }
                 self.cache_remove_order(target, live.sequence);
-                log::info!(
+                log::debug!(
                     "delivery {target} cancelled {} order level={} seq={} @ {}",
                     side.as_str(),
                     level + 1,

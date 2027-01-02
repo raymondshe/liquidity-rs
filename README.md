@@ -119,8 +119,12 @@ CNBC `XAU=` fallback) and serves the market-data mark-source contract at `/v1/ma
 `MarketDataService` CRs, and adds the market-data egress policy. The maker subscribes to the
 venue mark in `src/venue/ws.rs`; `src/adapter/data.rs` validates `markPriceUpdate` and stores it
 in `ReferencePrice`, and `src/strategy.rs` uses that fresh value as fair value (falling back to
-`MM_FALLBACK_FAIR_PRICE` and the local book at startup or when the mark is absent or unhealthy).
-Depth jitter is disabled and `MM_INVENTORY_SKEW=0` keeps the ladder from feeding back on itself.
+`MM_FALLBACK_FAIR_PRICE` and the local book at startup or after the 15-second reference TTL
+expires). A transient `healthy=false` frame no longer clears a fresh positive reference; only a
+sustained outage past the TTL or a market-data disconnect does. The feed itself tolerates short
+upstream poll hiccups (three consecutive failures or five seconds before reporting unhealthy) and
+suppresses disconnected-client tracebacks. Depth jitter is disabled and `MM_INVENTORY_SKEW=0`
+keeps the ladder from feeding back on itself.
 A dedicated `trade_sim` process on funded account `1000` drives self-contained spot round-trip
 prints on the same target.
 
@@ -148,7 +152,8 @@ MM_DEPTH_STEP_BPS=4 LIQUIDITY_LOG_LEVEL=info \
 SPYI/USD (`DEMO_TARGET=spyiusd`, account `1000`) runs the same spot stack on the quickstart's
 `quick-spyi-index` mark source. When the venue advertises `spyiusd@markPrice@1s`, the maker
 follows that live mark as fair value; `MM_FALLBACK_FAIR_PRICE` (`MM_SPYI_FAIR_PRICE`, 51.06 in
-the supervisor) only covers startup and periods when the mark is absent or unhealthy. GBP/USD
+the supervisor) only covers startup and periods when the mark is absent or stale past its
+15-second TTL (brief unhealthy frames retain the last positive reference). GBP/USD
 has no mark source, so its existing last-trade/book-mid fallback is unchanged. When the venue
 publishes `marketHours` on the target, the maker polls `/api/v1/backends` every second, cancels its
 resting quotes at the close, pauses quoting while closed, and resumes on the next open; any race
@@ -284,7 +289,7 @@ cargo run --bin trade_sim
 
 It uses public/BFF HTTP endpoints only: `/api/v1/backends`, `/api/v1/book`, `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`, `/delivery/v1/contracts`, `/options/v1/contract` and `/api/v1/perp/account` for metadata/books, `/api/v3/openOrders` and `/fapi/v1/openOrders` for open orders, `/api/v1/orders`, `/api/v1/orders/{intent_id}`, `/api/v1/orders/cancel` and `/api/v1/orders/amend` for spot/perp/delivery, `/options/v1/orders` for options, and `/api/v1/wallet/transfer` for optional options/delivery collateral top-up. The taker defaults to dedicated account `9002`; when that account's options collateral is low it deposits from the same account's spot quote balance, and when delivery collateral is low it deposits the base coin from spot. Empty books and spot targets outside their exchange regular session (`phase=closed` /
 `marketHours.status=closed`, for example SPYI/USD outside NYSE hours) are reported as skipped cycles
-and retried on the next tick without triggering venue error backoff. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; startup and a periodic sweep cancel only stale resting orders whose `clientOrderId` starts with `trade-sim-` on that account, so manual orders sharing the account can never be cancelled. Stale-order cleanup already terminal (`order_terminal`) is treated as benign, and the startup log includes the simulator PID so duplicate processes on a shared account/target are visible; run only one simulator per account and target because two processes would cancel each other's maker quotes. Empty/unrecognized client ids are left untouched. On a shared host the maker and simulator serialize venue writes per target through a lock file (`liquidity-rs-<target>.venue.lock` in the system temp directory), which prevents a fill from racing an in-flight amend in the local ledger for spot, perp and delivery. Consecutive maker writes leave a short handoff gap on the lease so the simulator is not starved behind a burst of queued amends. Run all three spot makers (GBP/USD on `9001`, SPYI/USD on `1000`, XAU/USD on `6`), the perp maker, perp scalper (user `6`), delivery maker, options maker and trade simulators (including the SPYI spot simulator on `1000` and XAU spot simulator on `1000`) under `scripts/supervise-bots.sh` to restart crashed children automatically and rotate oversized logs on restart and periodically while running. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
+and retried on the next tick without triggering venue error backoff. Failed venue requests (including `target_closed`) use bounded per-asset backoff and resume automatically without a restart; venue `503` mark-unhealthy risk halts are treated as skipped cycles rather than simulator failures. A spot maker order still in `pending_submit` after the initial wait is tracked and polled on following cycles (cancelling it if it opens, dropping it after 30 seconds) instead of logging repeated failures or stacking duplicate pending orders. Startup and a periodic sweep cancel only stale resting orders whose `clientOrderId` starts with `trade-sim-` on that account, so manual orders sharing the account can never be cancelled. Stale-order cleanup already terminal (`order_terminal`) is treated as benign, and the startup log includes the simulator PID so duplicate processes on a shared account/target are visible; run only one simulator per account and target because two processes would cancel each other's maker quotes. Empty/unrecognized client ids are left untouched. On a shared host the maker and simulator serialize venue writes per target through a lock file (`liquidity-rs-<target>.venue.lock` in the system temp directory), which prevents a fill from racing an in-flight amend in the local ledger for spot, perp and delivery. Consecutive maker writes leave a short handoff gap on the lease so the simulator is not starved behind a burst of queued amends. Run all three spot makers (GBP/USD on `9001`, SPYI/USD on `1000`, XAU/USD on `6`), the perp maker, perp scalper (user `6`), delivery maker, options maker and trade simulators (including the SPYI spot simulator on `1000` and XAU spot simulator on `1000`) under `scripts/supervise-bots.sh` to restart crashed children automatically and rotate oversized logs on restart and periodically while running. Use `SIM_TRADING_ENABLED=false` for a dry run, `SIM_OPTIONS_CONTRACTS=QQQ-…,…` to pin option contracts, and `SIM_MAX_CYCLES=N` for a bounded run.
 
 ## Configuration
 
@@ -528,7 +533,8 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 - `src/adapter/` — Nautilus factories, instrument mapping, live data/execution clients, startup/orphan sweeps.
 - `src/venue/` — exact-decimal demo DTOs, REST client, public/private WebSocket clients, local book synchronization.
 - `src/quoting.rs` — deterministic spot/perp ladder construction, caps, and unit tests.
-- `src/reference.rs` — shared mark price for mark-enabled markets (perpetuals and SPYI/USD spot), with a 15s staleness bound.
+- `src/reference.rs` — shared mark price for mark-enabled markets (perpetuals and SPYI/USD, XAU/USD spot), with a 15s staleness bound.
+- `scripts/xau-index-feed.py` / `scripts/deploy-xau-index.sh` — external XAU/USD spot mark source and deployment helper.
 - `src/strategy.rs` — Nautilus spot/perp market-maker strategy and order-lifecycle handling.
 - `src/scalper.rs` — Nautilus perpetual scalping strategy and reduce-only position exits.
 - `src/options/` — QQQ options chain discovery, mark-driven quoting, margin budget, native options order API.
@@ -551,7 +557,9 @@ If the forward drops, venue requests fail, the spot/perp bots log transport erro
 - Options stress margin is conservative and does not net positions; full two-sided coverage of every active contract needs ~`$1.8–1.9M`.
 - Rejected options orders are immutable ledger history. The live-book crossing buffer prevents new `amend_would_cross`/`post_only_would_cross` rows but cannot delete old ones.
 - Options delta hedging, portfolio/SPAN margin and funding/PnL attribution are not implemented.
-- HTTP 4xx responses are explicit rejections. Timeouts and 5xx remain unresolved for recovery instead of being reported as rejected. A 404 `order_not_found` from an intent status poll is retried for up to 500 ms before failing because the perp ledger's read-after-write guard can briefly return a stale follower read after submit.
+- HTTP 4xx responses are explicit rejections. Timeouts and 5xx remain unresolved for recovery instead of being reported as rejected; gateway/HTML 502–504 transport failures and connection resets are classified as retryable venue outages that arm shared recovery backoff instead of looping per-order cancel/requote storms. A 404 `order_not_found` from an intent status poll is retried for up to 500 ms before failing because the perp ledger's read-after-write guard can briefly return a stale follower read after submit.
+- The cross-process venue write lease covers only the venue write request, not intent polling or amend-event waits. A pending `202 pending_amend` intent that cannot be resolved emits `OrderModifyRejected` for its command and clears local amend state instead of falling through to `OrderUpdated`; matcher-event rejections clear local pending amend state without emitting a conflicting duplicate rejection.
+- Periodic INFO summaries (`ladder`, `delivery ladder`, `options: expiries=`, `trade sim summary`) are rate-limited to roughly once per minute (per-placement/cancel, per-fill simulator outcomes and scalper quote decisions are DEBUG), while fills, warnings and actionable state changes remain visible.
 - This is an initial local integration, not a production-certified low-latency deployment. Measure wire-to-quote and fill-to-hedge latency before making performance claims.
 
 ## Troubleshooting

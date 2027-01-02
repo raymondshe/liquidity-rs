@@ -140,6 +140,9 @@ spec:
           port: ${PORT}
 EOF
 
+# A configmap-only update does not change the Deployment pod template, so
+# explicitly restart to pick up an edited feed script.
+kubectl -n "$NS" rollout restart "deployment/${NAME}"
 kubectl -n "$NS" rollout status "deployment/${NAME}" --timeout=120s
 
 # Add the XAU mark source to both MarketDataService CRs. The operator renders
