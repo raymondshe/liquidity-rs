@@ -2351,6 +2351,16 @@ impl Simulator {
                 return;
             }
         };
+        if let Some(backend) = state.backend.as_ref()
+            && !backend.is_trading()
+        {
+            self.stats.skipped += 1;
+            debug!(
+                "perp {}: not trading phase={} status={}",
+                config.perp_target, backend.phase, backend.trading_status
+            );
+            return;
+        }
         let Some(quote) = parse_state_quote(&state) else {
             self.stats.skipped += 1;
             return;
@@ -3333,6 +3343,13 @@ mod tests {
         }))
         .unwrap();
         assert!(!closed_hours.is_trading());
+        let close_only: BackendSnap = serde_json::from_value(json!({
+            "product": "perpetual",
+            "phase": "close_only",
+            "tradingStatus": "CLOSE_ONLY"
+        }))
+        .unwrap();
+        assert!(!close_only.is_trading());
         let quote = parse_state_quote(&state).unwrap();
         assert_eq!(quote.best_bid, dec!(44985.9));
         assert_eq!(quote.best_ask, dec!(45004));

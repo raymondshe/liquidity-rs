@@ -299,7 +299,7 @@ pub struct PerpScalper {
     last_quote: Option<(Decimal, Decimal)>,
     last_mid: Option<Decimal>,
     recovery: RecoveryBackoff,
-    recovery_cancel_requested: bool,
+    venue_halted: bool,
     entry_bid: Option<ManagedOrder>,
     entry_ask: Option<ManagedOrder>,
     exit_order: Option<ManagedOrder>,
@@ -335,7 +335,7 @@ impl PerpScalper {
             last_quote: None,
             last_mid: (fallback_fair_price > Decimal::ZERO).then_some(fallback_fair_price),
             recovery,
-            recovery_cancel_requested: false,
+            venue_halted: false,
             entry_bid: None,
             entry_ask: None,
             exit_order: None,
@@ -398,24 +398,9 @@ impl PerpScalper {
         }
     }
 
-    fn begin_recovery(&mut self, reason: &str, cancel_orders: bool) {
+    fn begin_recovery(&mut self, reason: &str) {
         let (backoff, freshly_armed) = self.recovery.record_failure(Instant::now());
-        let should_cancel = cancel_orders && !self.recovery_cancel_requested;
-        if !freshly_armed && !should_cancel {
-            return;
-        }
-        if should_cancel {
-            self.recovery_cancel_requested = true;
-            log::error!(
-                "scalp venue halted ({reason}); cancelling resting orders for {}ms",
-                backoff.as_millis()
-            );
-            if let Err(error) =
-                self.cancel_all_orders(self.config.instrument_id, None, None, true, None)
-            {
-                log::warn!("scalp failed to cancel orders during recovery: {error}");
-            }
-        } else if freshly_armed {
+        if freshly_armed {
             log::warn!(
                 "scalp venue temporarily unavailable ({reason}); retrying in {}ms",
                 backoff.as_millis()
@@ -423,9 +408,23 @@ impl PerpScalper {
         }
     }
 
+    fn halt_on_target_closed(&mut self, reason: &str) {
+        if self.venue_halted {
+            return;
+        }
+        self.venue_halted = true;
+        log::error!(
+            "scalp venue target is close-only ({reason}); cancelling resting orders and halting until restart"
+        );
+        if let Err(error) =
+            self.cancel_all_orders(self.config.instrument_id, None, None, true, None)
+        {
+            log::warn!("scalp failed to cancel orders while halting: {error}");
+        }
+    }
+
     fn record_recovery_success(&mut self) {
         self.recovery.record_success();
-        self.recovery_cancel_requested = false;
     }
 
     fn normalize_price(
@@ -836,6 +835,15 @@ impl PerpScalper {
             return Ok(());
         };
         let now = Instant::now();
+        if self.venue_halted {
+            // Close-only is terminal for this process. Keep cancelling any
+            // remaining managed orders, but never submit new risk.
+            self.cancel_entry_orders()?;
+            if let Some(active) = self.exit_order {
+                self.cancel_order_if_not_pending(active.client_order_id)?;
+            }
+            return Ok(());
+        }
         self.reconcile_venue_position(now)?;
         match self.recovery.poll(now) {
             RecoveryGate::Ready { retried } => {
@@ -1100,6 +1108,9 @@ impl PerpScalper {
 
 nautilus_strategy!(PerpScalper, {
     fn on_order_accepted(&mut self, _event: OrderAccepted) {
+        if self.venue_halted {
+            return;
+        }
         let attempts = self.recovery.attempts();
         self.record_recovery_success();
         if attempts > 0 {
@@ -1110,6 +1121,13 @@ nautilus_strategy!(PerpScalper, {
     fn on_order_rejected(&mut self, event: OrderRejected) {
         let reason = event.reason.as_str();
         self.remove_order(event.client_order_id);
+        if self.venue_halted {
+            return;
+        }
+        if is_target_closed_reason(reason) {
+            self.halt_on_target_closed(reason);
+            return;
+        }
         if reason.eq_ignore_ascii_case("invalid_order") {
             self.invalid_order_rejections = self.invalid_order_rejections.saturating_add(1);
             if self.invalid_order_rejections == 1 {
@@ -1131,7 +1149,7 @@ nautilus_strategy!(PerpScalper, {
         }
         log::debug!("scalp order rejected {}: {reason}", event.client_order_id);
         if is_retryable_venue_halt_reason(reason) {
-            self.begin_recovery(reason, is_target_closed_reason(reason));
+            self.begin_recovery(reason);
         } else {
             self.reject_backoff_until = Some(Instant::now() + Duration::from_secs(1));
         }
@@ -1139,6 +1157,13 @@ nautilus_strategy!(PerpScalper, {
 
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
         let reason = event.reason.as_str();
+        if self.venue_halted {
+            return;
+        }
+        if is_target_closed_reason(reason) {
+            self.halt_on_target_closed(reason);
+            return;
+        }
         if is_vanished_order_reason(reason) {
             log::debug!(
                 "scalp dropping vanished order {} after cancel rejected: {reason}",
@@ -1146,7 +1171,7 @@ nautilus_strategy!(PerpScalper, {
             );
             self.remove_order(event.client_order_id);
         } else if is_retryable_venue_halt_reason(reason) {
-            self.begin_recovery(reason, is_target_closed_reason(reason));
+            self.begin_recovery(reason);
         } else {
             log::debug!(
                 "scalp cancel rejected {}: {reason}; retrying on next refresh",
@@ -1185,6 +1210,13 @@ nautilus_strategy!(PerpScalper, {
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
         let reason = event.reason.as_str();
+        if self.venue_halted {
+            return;
+        }
+        if is_target_closed_reason(reason) {
+            self.halt_on_target_closed(reason);
+            return;
+        }
         if is_pending_amend_reason(reason) || is_inflight_timeout_reason(reason) {
             let attempts = self
                 .amend_cooldowns
@@ -1213,7 +1245,7 @@ nautilus_strategy!(PerpScalper, {
             );
             self.remove_order(event.client_order_id);
         } else if is_retryable_venue_halt_reason(reason) {
-            self.begin_recovery(reason, is_target_closed_reason(reason));
+            self.begin_recovery(reason);
         } else {
             // A post-only entry amend can cross after the mark moves. Cancel
             // and replace the quote on a later refresh instead of looping on
@@ -1287,11 +1319,11 @@ impl DataActor for PerpScalper {
         self.position_mismatch_seen = None;
         self.amend_cooldowns.clear();
         self.last_status = None;
+        self.venue_halted = false;
         self.recovery = RecoveryBackoff::new(
             Duration::from_millis(self.config.recovery_initial_ms),
             Duration::from_millis(self.config.recovery_max_ms),
         );
-        self.recovery_cancel_requested = false;
         Ok(())
     }
 
