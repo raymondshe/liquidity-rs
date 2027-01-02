@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode};
 use rust_decimal::Decimal;
@@ -7,11 +8,13 @@ use thiserror::Error;
 
 use super::model::{
     AmendOrderRequest, AssetsResponse, BookView, CancelOrderRequest, DepthView, DeskOrder, EventId,
-    EventsResponse, MarketSession, NewLimitOrder, OpenOrderRow, OrderIntentResponse, OrdersView,
-    PlaceBatchOutcome, PlaceBatchRequest, PlaceOrderRequest, PublicBackendsResponse,
-    PublicBookResponse, PublicCatalogResponse, PublicTarget, StateResponse, SymbolConfig,
-    SymbolView, WriteResponse,
+    EventsResponse, MarketSession, NewLimitOrder, ORDER_WAIT_MS, OpenOrderRow, OrderIntentResponse,
+    OrdersView, PerpView, PlaceBatchOutcome, PlaceBatchRequest, PlaceOrderRequest,
+    PublicBackendsResponse, PublicBookResponse, PublicCatalogResponse, PublicTarget, StateResponse,
+    SymbolConfig, SymbolView, WriteResponse,
 };
+
+const TARGET_METADATA_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum VenueError {
@@ -54,6 +57,11 @@ pub struct DemoHttpClient {
     base_url: String,
     target: String,
     user_id: u64,
+    /// Static target metadata (product, symbol, venue id) fetched from
+    /// `/api/v1/backends`. Status polling and order reconciliation need only
+    /// this metadata plus `openOrders`; refetching the full backends catalogue
+    /// for every query multiplied request volume.
+    target_cache: Arc<Mutex<Option<(Instant, PublicTarget)>>>,
 }
 
 impl DemoHttpClient {
@@ -74,6 +82,7 @@ impl DemoHttpClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             target: target.to_string(),
             user_id,
+            target_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -127,7 +136,7 @@ impl DemoHttpClient {
                 ],
             )
             .await?;
-        let orders = self.open_orders(&target, &product).await?;
+        let orders = self.fetch_open_orders(&target, &product).await?;
         let perp = if product.eq_ignore_ascii_case("perpetual")
             || product.eq_ignore_ascii_case("delivery")
         {
@@ -222,7 +231,7 @@ impl DemoHttpClient {
         })
     }
 
-    async fn open_orders(
+    async fn fetch_open_orders(
         &self,
         target: &PublicTarget,
         product: &str,
@@ -261,6 +270,47 @@ impl DemoHttpClient {
             truncated: false,
             items,
         })
+    }
+
+    async fn target_metadata(&self) -> Result<PublicTarget, VenueError> {
+        if let Some(target) = self
+            .target_cache
+            .lock()
+            .expect("target metadata cache poisoned")
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < TARGET_METADATA_TTL)
+            .map(|(_, target)| target.clone())
+        {
+            return Ok(target);
+        }
+        let backends: PublicBackendsResponse = self.get("/api/v1/backends", &[]).await?;
+        let target = self.find_target(backends)?;
+        *self
+            .target_cache
+            .lock()
+            .expect("target metadata cache poisoned") = Some((Instant::now(), target.clone()));
+        Ok(target)
+    }
+
+    /// Owner-scoped open orders only. Used by order-status reconciliation so a
+    /// single status check does not also fetch the book, catalog and account.
+    pub async fn open_orders(&self) -> Result<OrdersView, VenueError> {
+        let target = self.target_metadata().await?;
+        let product = target.product.clone();
+        self.fetch_open_orders(&target, &product).await
+    }
+
+    /// Perpetual account/position view without the book and open-orders reads.
+    pub async fn perp_account(&self) -> Result<PerpView, VenueError> {
+        let _ = self.target_metadata().await?;
+        self.get(
+            "/api/v1/perp/account",
+            &[
+                ("target", self.target.clone()),
+                ("user_id", self.user_id.to_string()),
+            ],
+        )
+        .await
     }
 
     pub async fn assets(&self) -> Result<AssetsResponse, VenueError> {
@@ -362,6 +412,7 @@ impl DemoHttpClient {
             new_price,
             new_volume,
             client_request_id,
+            wait_ms: Some(ORDER_WAIT_MS),
         };
         self.post("/api/v1/orders/amend", &request).await
     }
@@ -585,6 +636,7 @@ mod tests {
             leverage: None,
             maker_fee_rate: "0".to_string(),
             taker_fee_rate: "0".to_string(),
+            wait_ms: None,
         };
         let outcome = client
             .place_batch(vec![
@@ -728,5 +780,61 @@ mod tests {
         assert!(!state.market_session.open);
         assert_eq!(state.product, "spot");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_orders_and_perp_account_reuse_cached_target_metadata() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let backends = r#"{"targets":[{"id":"spyiusd","symbol":"SPYIUSD","product":"spot"}]}"#;
+            let open_orders = r#"[{"orderId":42,"price":"1.30","origQty":"1","side":"Buy","type":"LIMIT_MAKER"}]"#;
+            let perp = r#"{"instrument":1,"positions":[{"position":{"user":1,"instrument":1,"size":"2","entry_price":"100","state":"Open"}}]}"#;
+            for body in [backends, open_orders, open_orders, perp] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 4096];
+                let read = stream.read(&mut buffer).await.unwrap();
+                server_requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).to_string());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = DemoHttpClient::new(&format!("http://{addr}"), "spyiusd", 1).unwrap();
+        let first = client.open_orders().await.unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].order.sequence, 42);
+        assert_eq!(first.items[0].order.side, "Buy");
+        let second = client.open_orders().await.unwrap();
+        assert_eq!(second.items.len(), 1);
+        let perp = client.perp_account().await.unwrap();
+        assert_eq!(perp.net_position(1), Some(dec_helper("2")));
+        server.await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].starts_with("GET /api/v1/backends"));
+        assert!(requests[1].starts_with("GET /api/v3/openOrders?"));
+        assert!(requests[1].contains("symbol=SPYIUSD"));
+        assert!(requests[1].contains("userId=1"));
+        assert!(requests[2].starts_with("GET /api/v3/openOrders?"));
+        assert!(requests[3].starts_with("GET /api/v1/perp/account?"));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("GET /api/v1/backends"))
+                .count(),
+            1,
+            "target metadata is cached across status/account reads"
+        );
+    }
+
+    fn dec_helper(value: &str) -> Decimal {
+        value.parse().unwrap()
     }
 }

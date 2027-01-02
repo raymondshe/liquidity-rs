@@ -238,6 +238,10 @@ struct OptionsLiveCache {
     held: Decimal,
     positions: HashMap<u64, Decimal>,
     orders: HashMap<String, OrderView>,
+    /// Orders observed in a terminal state. Kept so the engine can drop a
+    /// tracked quote before attempting an amend the venue will reject with
+    /// `options_unknown_order`.
+    terminal_orders: HashSet<String>,
     updated_at: Option<Instant>,
 }
 
@@ -257,11 +261,16 @@ impl OptionsLiveCache {
                 )
             })
             .collect();
-        self.orders = state
-            .orders
-            .into_iter()
-            .map(|entry| (entry.order.id.clone(), entry.order))
-            .collect();
+        self.orders.clear();
+        self.terminal_orders.clear();
+        for entry in state.orders {
+            let order = entry.order;
+            if order.is_open() {
+                self.orders.insert(order.id.clone(), order);
+            } else {
+                self.terminal_orders.insert(order.id);
+            }
+        }
         self.seq = state.seq;
         self.has_snapshot = true;
         self.needs_resync = false;
@@ -289,20 +298,65 @@ impl OptionsLiveCache {
         }
         if let Some(orders) = &patch.orders {
             for entry in orders {
-                self.orders
-                    .insert(entry.order.id.clone(), entry.order.clone());
+                let order = entry.order.clone();
+                if order.is_open() {
+                    self.terminal_orders.remove(&order.id);
+                    self.orders.insert(order.id.clone(), order);
+                } else {
+                    self.orders.remove(&order.id);
+                    self.terminal_orders.insert(order.id);
+                }
             }
         }
         for removed in &patch.removed_orders {
             self.orders.remove(removed);
         }
         self.orders.retain(|_, order| order.is_open());
+        // Bound the tombstone set; a tracked quote is always one of the most
+        // recent orders, so dropping ancient entries cannot hide its terminal
+        // state for long.
+        if self.terminal_orders.len() > 4096 {
+            self.terminal_orders.clear();
+        }
         if patch.seq > 0 {
             self.seq = self.seq.max(patch.seq);
         }
         self.needs_resync = false;
         self.updated_at = Some(Instant::now());
     }
+}
+
+/// Removes tracked quotes whose order already reached a terminal state in the
+/// private user stream. The stream's order window is not authoritative for
+/// open-order reconciliation (older open rows can be trimmed), so absence from
+/// the window is ignored; only an explicit terminal state clears a slot.
+fn drop_terminal_quotes(
+    contracts: &mut HashMap<String, ContractState>,
+    terminal_orders: &HashSet<String>,
+) -> usize {
+    if terminal_orders.is_empty() {
+        return 0;
+    }
+    let mut dropped = 0usize;
+    for state in contracts.values_mut() {
+        if state
+            .bid
+            .as_ref()
+            .is_some_and(|quote| terminal_orders.contains(&quote.order_id))
+        {
+            state.bid = None;
+            dropped += 1;
+        }
+        if state
+            .ask
+            .as_ref()
+            .is_some_and(|quote| terminal_orders.contains(&quote.order_id))
+        {
+            state.ask = None;
+            dropped += 1;
+        }
+    }
+    dropped
 }
 
 struct Engine {
@@ -436,6 +490,20 @@ impl Engine {
                 .unwrap_or(Decimal::ZERO);
         }
         true
+    }
+
+    fn drop_terminal_quotes_from_private(&mut self) -> usize {
+        if !self.private_ready() {
+            return 0;
+        }
+        let live = Arc::clone(&self.live);
+        let cache = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dropped = drop_terminal_quotes(&mut self.contracts, &cache.terminal_orders);
+        drop(cache);
+        if dropped > 0 {
+            log::debug!("options dropped {dropped} quote(s) whose private order state is terminal");
+        }
+        dropped
     }
 }
 
@@ -600,6 +668,7 @@ impl Engine {
         }
         self.sync_overview().await;
         self.refresh_underlying().await;
+        self.drop_terminal_quotes_from_private();
         if self.private_ready() || self.cycles.is_multiple_of(self.config.reconcile_every) {
             self.reconcile_all().await;
         }
@@ -2437,6 +2506,94 @@ mod tests {
         };
         let client = OptionsClient::new(&config.rest_url, 1).unwrap();
         Engine::new(config, client)
+    }
+
+    fn order_entry(id: &str, state: &str) -> crate::options::model::OrderEntry {
+        crate::options::model::OrderEntry {
+            order: OrderView {
+                id: id.into(),
+                contract: 1,
+                state: state.into(),
+                side: "Buy".into(),
+                price: "1".into(),
+                volume: "1".into(),
+                filled_volume: String::new(),
+                cancel_pending: false,
+                engine_sequence: None,
+            },
+        }
+    }
+
+    #[test]
+    fn private_cache_records_terminal_orders_without_clearing_on_window_removal() {
+        let mut cache = OptionsLiveCache::default();
+        cache.apply_snapshot(OptionsOverviewFields {
+            account: None,
+            orders: vec![
+                order_entry("open-1", "Open"),
+                order_entry("dead-1", "Cancelled"),
+            ],
+            positions: Vec::new(),
+            seq: 1,
+        });
+        assert!(cache.orders.contains_key("open-1"));
+        assert!(cache.terminal_orders.contains("dead-1"));
+
+        cache.apply_patch(&crate::venue::private_ws::OptionsPatchFrame {
+            event: "OVERVIEW_PATCH".into(),
+            seq: 2,
+            account: None,
+            orders: Some(vec![
+                order_entry("open-1", "Filled"),
+                order_entry("open-2", "Open"),
+            ]),
+            removed_orders: Vec::new(),
+            positions: None,
+            removed_positions: Vec::new(),
+        });
+        assert!(!cache.orders.contains_key("open-1"));
+        assert!(cache.terminal_orders.contains("open-1"));
+        assert!(cache.orders.contains_key("open-2"));
+
+        // Trimming an older open order out of the 50-row private window must
+        // not mark it terminal; only an explicit terminal state may do that.
+        cache.apply_patch(&crate::venue::private_ws::OptionsPatchFrame {
+            event: "OVERVIEW_PATCH".into(),
+            seq: 3,
+            account: None,
+            orders: None,
+            removed_orders: vec!["open-2".into()],
+            positions: None,
+            removed_positions: Vec::new(),
+        });
+        assert!(!cache.orders.contains_key("open-2"));
+        assert!(!cache.terminal_orders.contains("open-2"));
+    }
+
+    #[test]
+    fn terminal_private_order_drops_only_the_matching_quote() {
+        let mut contracts = HashMap::new();
+        contracts.insert(
+            "QQQ-261225-640-C".into(),
+            ContractState {
+                contract: contract(),
+                bid: Some(QuoteState {
+                    order_id: "dead-bid".into(),
+                    price: dec!(1),
+                }),
+                ask: Some(QuoteState {
+                    order_id: "open-ask".into(),
+                    price: dec!(2),
+                }),
+                position: dec!(0),
+            },
+        );
+        let terminal = HashSet::from(["dead-bid".to_string()]);
+        assert_eq!(drop_terminal_quotes(&mut contracts, &terminal), 1);
+        let state = &contracts["QQQ-261225-640-C"];
+        assert!(state.bid.is_none());
+        assert!(state.ask.is_some());
+        assert_eq!(drop_terminal_quotes(&mut contracts, &terminal), 0);
     }
 
     #[test]

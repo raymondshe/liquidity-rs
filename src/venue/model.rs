@@ -301,6 +301,10 @@ pub struct Balance {
     pub locked: String,
 }
 
+/// Bounded wait sent with order writes so the BFF long-polls the ledger's
+/// applied sequence instead of the client polling `/orders/{id}` in a loop.
+pub const ORDER_WAIT_MS: u64 = 1_500;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NewLimitOrder {
     pub side: String,
@@ -319,6 +323,8 @@ pub struct NewLimitOrder {
     pub maker_fee_rate: String,
     #[serde(default = "default_fee_rate")]
     pub taker_fee_rate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -352,6 +358,8 @@ pub struct PlaceOrderRequest {
     pub maker_fee_rate: String,
     pub taker_fee_rate: String,
     pub client_order_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
 }
 
 impl PlaceOrderRequest {
@@ -371,6 +379,7 @@ impl PlaceOrderRequest {
             maker_fee_rate: order.maker_fee_rate,
             taker_fee_rate: order.taker_fee_rate,
             client_order_id: order.client_order_id,
+            wait_ms: order.wait_ms.or(Some(ORDER_WAIT_MS)),
         }
     }
 }
@@ -395,6 +404,8 @@ pub struct AmendOrderRequest {
     pub new_price: Option<String>,
     pub new_volume: Option<String>,
     pub client_request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -813,11 +824,13 @@ mod tests {
                 leverage: None,
                 maker_fee_rate: "0".into(),
                 taker_fee_rate: "0".into(),
+                wait_ms: None,
             },
         );
         let spot_json = serde_json::to_value(&spot).unwrap();
         assert!(spot_json.get("reduce_only").is_none());
         assert!(spot_json.get("leverage").is_none());
+        assert_eq!(spot_json["wait_ms"], ORDER_WAIT_MS);
 
         let perp = PlaceOrderRequest::new(
             "btcusdt-perp".into(),
@@ -833,9 +846,11 @@ mod tests {
                 leverage: Some(5),
                 maker_fee_rate: "0".into(),
                 taker_fee_rate: "0".into(),
+                wait_ms: Some(250),
             },
         );
         let perp_json = serde_json::to_value(&perp).unwrap();
+        assert_eq!(perp_json["wait_ms"], 250);
         assert_eq!(perp_json["reduce_only"], true);
         assert_eq!(perp_json["leverage"], 5);
         assert_eq!(perp_json["tif"], "IOC");

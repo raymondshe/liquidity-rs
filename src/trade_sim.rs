@@ -31,8 +31,17 @@ use crate::{
 const DEFAULT_ASSET_LIST: &str = "spot,perp,options,delivery";
 // Covers one slow maker write (HTTP timeout plus intent wait).
 const TRADE_SIM_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
-const SPOT_MAKER_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+const STATUS_POLL_INITIAL_MS: u64 = 50;
+const STATUS_POLL_MAX_MS: u64 = 500;
+const BACKENDS_CACHE_TTL: Duration = Duration::from_secs(5);
+const OPTIONS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+fn next_status_poll_delay_ms(delay_ms: u64) -> u64 {
+    delay_ms
+        .saturating_mul(2)
+        .clamp(STATUS_POLL_INITIAL_MS, STATUS_POLL_MAX_MS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Asset {
@@ -686,29 +695,27 @@ fn cap_quantity(
     (quantity >= step).then_some(quantity)
 }
 
-/// Plan the passive half of a self-contained spot round trip: one tick inside
-/// the live spread, on the side the taker is about to hit. Keeping both legs
-/// inside the simulator avoids filling a fast-amending maker order while an
-/// amend is in flight.
 fn transferable_spot_funds(spot_free: Decimal, reserve: Decimal, desired: Decimal) -> Decimal {
     desired.min((spot_free - reserve).max(Decimal::ZERO))
 }
 
-fn plan_spot_maker(taker_side: Side, quote: &BookQuote, size: Decimal) -> Option<TradePlan> {
+/// Plan a marketable spot IOC order at the live best quote. Spot prints take
+/// liquidity from resting venue orders (including the spot market makers) so
+/// the simulator generates real maker fills and history instead of matching
+/// both legs on the simulator account.
+fn plan_spot_take(side: Side, quote: &BookQuote, size: Decimal) -> Option<TradePlan> {
     if quote.best_bid <= Decimal::ZERO
+        || quote.best_ask <= Decimal::ZERO
         || quote.best_ask <= quote.best_bid
         || quote.price_tick <= Decimal::ZERO
     {
         return None;
     }
-    let (side, price) = match taker_side {
-        Side::Buy => (Side::Sell, quote.best_ask - quote.price_tick),
-        Side::Sell => (Side::Buy, quote.best_bid + quote.price_tick),
+    let (price, level_volume) = match side {
+        Side::Buy => (quote.best_ask, quote.ask_volume),
+        Side::Sell => (quote.best_bid, quote.bid_volume),
     };
-    if price <= quote.best_bid || price >= quote.best_ask {
-        return None;
-    }
-    let quantity = cap_quantity(size, Decimal::ZERO, quote.qty_step, false)?;
+    let quantity = cap_quantity(size, level_volume, quote.qty_step, false)?;
     Some(TradePlan {
         side,
         price,
@@ -798,6 +805,7 @@ fn is_filled_state(state: &str) -> bool {
     normalized_state(state).contains("filled")
 }
 
+#[cfg(test)]
 fn is_pending_state(state: &str) -> bool {
     let normalized = normalized_state(state);
     normalized.starts_with("pending") || matches!(normalized.as_str(), "new" | "accepted" | "open")
@@ -1212,7 +1220,7 @@ impl Bff {
             .lock()
             .expect("backends cache poisoned")
             .as_ref()
-            && at.elapsed() < Duration::from_millis(500)
+            && at.elapsed() < BACKENDS_CACHE_TTL
         {
             return Ok(value.clone());
         }
@@ -1386,6 +1394,7 @@ impl Bff {
             "maker_fee_rate": "0",
             "taker_fee_rate": "0",
             "client_order_id": client_order_id,
+            "wait_ms": config.order_wait_ms.min(2_000),
         });
         if let Some(leverage) = leverage {
             body["leverage"] = json!(leverage);
@@ -1439,6 +1448,7 @@ impl Bff {
             .and_then(Value::as_str)
             .unwrap_or("pending_submit")
             .to_string();
+        let mut poll_delay_ms = STATUS_POLL_INITIAL_MS;
         loop {
             match self.get_value(&status_path, &[]).await {
                 Ok(status) => {
@@ -1456,102 +1466,12 @@ impl Bff {
                 break;
             }
             tokio::time::sleep(
-                Duration::from_millis(50).min(deadline.saturating_duration_since(now)),
+                Duration::from_millis(poll_delay_ms).min(deadline.saturating_duration_since(now)),
             )
             .await;
+            poll_delay_ms = next_status_poll_delay_ms(poll_delay_ms);
         }
         Ok(last)
-    }
-
-    async fn place_spot_maker(
-        &self,
-        config: &SimConfig,
-        target: &str,
-        side: Side,
-        price: Decimal,
-        quantity: Decimal,
-        client_order_id: String,
-    ) -> Result<SpotMakerPlacement> {
-        let body = json!({
-            "side": side.as_str(),
-            "user_id": config.spot_user_id,
-            "target": target,
-            "type": "Limit",
-            "tif": "GTC",
-            "price": fmt_decimal(price),
-            "volume": fmt_decimal(quantity),
-            "volume_unit": "base",
-            "post_only": true,
-            "maker_fee_rate": "0",
-            "taker_fee_rate": "0",
-            "client_order_id": client_order_id,
-        });
-        let response = self.post_value("/api/v1/orders", &body).await?;
-        if let Some(error) = response.get("error").and_then(Value::as_str) {
-            bail!("maker order rejected: {error}");
-        }
-        let status_path = response
-            .get("status_url")
-            .and_then(Value::as_str)
-            .filter(|url| !url.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                response
-                    .get("intent_id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(|intent_id| format!("/api/v1/orders/{intent_id}?target={target}"))
-            });
-        let mut state = response
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("pending_submit")
-            .to_string();
-        let mut sequence = response
-            .get("engine_sequence")
-            .and_then(Value::as_u64)
-            .or_else(|| response.get("sequence").and_then(Value::as_u64));
-        let Some(status_path) = status_path else {
-            return Ok(SpotMakerPlacement {
-                state,
-                sequence,
-                status_path: None,
-            });
-        };
-        let deadline = Instant::now() + Duration::from_millis(config.order_wait_ms);
-        while Instant::now() < deadline {
-            if state.eq_ignore_ascii_case("open") && sequence.is_some() {
-                return Ok(SpotMakerPlacement {
-                    state,
-                    sequence,
-                    status_path: Some(status_path),
-                });
-            }
-            if is_terminal_state(&state) {
-                return Ok(SpotMakerPlacement {
-                    state,
-                    sequence,
-                    status_path: Some(status_path),
-                });
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            match self.get_value(&status_path, &[]).await {
-                Ok(status) => {
-                    if let Some(value) = status.get("state").and_then(Value::as_str) {
-                        state = value.to_string();
-                    }
-                    if let Some(value) = status.get("engine_sequence").and_then(Value::as_u64) {
-                        sequence = Some(value);
-                    }
-                }
-                Err(error) => debug!("maker status poll {status_path}: {error}"),
-            }
-        }
-        Ok(SpotMakerPlacement {
-            state,
-            sequence,
-            status_path: Some(status_path),
-        })
     }
 
     async fn cancel_order(
@@ -1631,6 +1551,7 @@ impl Bff {
         } else {
             initial_state
         };
+        let mut poll_delay_ms = STATUS_POLL_INITIAL_MS;
         loop {
             match self.get_value(&status_path, &[]).await {
                 Ok(status) => {
@@ -1652,9 +1573,10 @@ impl Bff {
                 break;
             }
             tokio::time::sleep(
-                Duration::from_millis(50).min(deadline.saturating_duration_since(now)),
+                Duration::from_millis(poll_delay_ms).min(deadline.saturating_duration_since(now)),
             )
             .await;
+            poll_delay_ms = next_status_poll_delay_ms(poll_delay_ms);
         }
         Ok(last)
     }
@@ -1678,7 +1600,7 @@ impl Bff {
             "post_only": false,
             "reduce_only": plan.reduce_only,
             "client_order_id": client_order_id,
-            "wait_ms": 0,
+            "wait_ms": config.order_wait_ms.min(2_000),
         });
         let response = self.post_value("/options/v1/orders", &body).await?;
         if let Some(error) = response.get("error").and_then(Value::as_str) {
@@ -1705,8 +1627,14 @@ impl Bff {
         let mut last = extract_option_state(&response)
             .unwrap_or("pending")
             .to_string();
+        let mut poll_delay_ms = STATUS_POLL_INITIAL_MS;
         while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(poll_delay_ms).min(remaining)).await;
+            poll_delay_ms = next_status_poll_delay_ms(poll_delay_ms);
             match self.get_value(&status_path, &[]).await {
                 Ok(status) => {
                     if let Some(state) = extract_option_state(&status) {
@@ -1731,26 +1659,11 @@ struct Stats {
     errors: u64,
 }
 
-struct SpotMakerPlacement {
-    state: String,
-    sequence: Option<u64>,
-    status_path: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct PendingSpotMaker {
-    status_path: String,
-    side: Side,
-    price: Decimal,
-    started_at: Instant,
-}
-
 struct Simulator {
     config: SimConfig,
     bff: Bff,
     seq: u64,
     spot_next: Side,
-    pending_spot_maker: Option<PendingSpotMaker>,
     perp_next: Side,
     options_contracts: Vec<SimOptionContract>,
     options_cursor: usize,
@@ -1768,6 +1681,7 @@ struct Simulator {
     delivery_write_locks: HashMap<String, PathBuf>,
     last_delivery_refresh: Instant,
     last_delivery_fund_check: Instant,
+    last_options_refresh: Instant,
     stats: Stats,
     last_summary_at: Option<Instant>,
     cycle: u64,
@@ -1792,7 +1706,6 @@ impl Simulator {
             bff,
             seq: 0,
             spot_next: Side::Buy,
-            pending_spot_maker: None,
             perp_next: Side::Buy,
             options_contracts: Vec::new(),
             options_cursor: 0,
@@ -1810,6 +1723,7 @@ impl Simulator {
             delivery_write_locks: HashMap::new(),
             last_delivery_refresh: Instant::now() - Duration::from_secs(3600),
             last_delivery_fund_check: Instant::now(),
+            last_options_refresh: Instant::now() - OPTIONS_REFRESH_INTERVAL,
             stats: Stats::default(),
             last_summary_at: None,
             cycle: 0,
@@ -2104,6 +2018,7 @@ impl Simulator {
     }
 
     async fn refresh_options_contracts(&mut self) {
+        self.last_options_refresh = Instant::now();
         let info = match self.bff.exchange_info().await {
             Ok(info) => info,
             Err(error) => {
@@ -2270,117 +2185,7 @@ impl Simulator {
         self.cycle += 1;
     }
 
-    async fn poll_pending_spot_maker(&mut self) -> bool {
-        let Some(pending) = self.pending_spot_maker.clone() else {
-            return false;
-        };
-        let config = self.config.clone();
-        match self.bff.get_value(&pending.status_path, &[]).await {
-            Ok(status) => {
-                let state = status
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let normalized = normalized_state(&state);
-                let sequence = status.get("engine_sequence").and_then(Value::as_u64);
-                if is_terminal_state(&state) {
-                    debug!(
-                        "trade sim spot maker {} @ {} settled: {state}",
-                        pending.side.as_str(),
-                        fmt_decimal(pending.price),
-                    );
-                    self.pending_spot_maker = None;
-                    self.stats.skipped += 1;
-                    return true;
-                }
-                if normalized == "open" {
-                    if let Some(sequence) = sequence {
-                        match self
-                            .bff
-                            .cancel_order(
-                                config.spot_user_id,
-                                &config.spot_target,
-                                pending.side.as_str(),
-                                &fmt_decimal(pending.price),
-                                sequence,
-                            )
-                            .await
-                        {
-                            Ok(()) => debug!(
-                                "trade sim spot pending maker {} @ {} opened; cancelled seq={sequence}",
-                                pending.side.as_str(),
-                                fmt_decimal(pending.price),
-                            ),
-                            Err(error) => debug!(
-                                "trade sim spot pending maker {} @ {} cleanup failed: {error}",
-                                pending.side.as_str(),
-                                fmt_decimal(pending.price),
-                            ),
-                        }
-                        self.pending_spot_maker = None;
-                    } else if pending.started_at.elapsed() >= SPOT_MAKER_PENDING_TIMEOUT {
-                        debug!(
-                            "trade sim spot pending maker {} @ {} stayed open without a sequence for {}s; dropping tracking",
-                            pending.side.as_str(),
-                            fmt_decimal(pending.price),
-                            SPOT_MAKER_PENDING_TIMEOUT.as_secs(),
-                        );
-                        self.pending_spot_maker = None;
-                    } else {
-                        debug!(
-                            "trade sim spot pending maker {} @ {} reports open without a sequence; polling again",
-                            pending.side.as_str(),
-                            fmt_decimal(pending.price),
-                        );
-                    }
-                    self.stats.skipped += 1;
-                    return true;
-                }
-                if pending.started_at.elapsed() >= SPOT_MAKER_PENDING_TIMEOUT {
-                    debug!(
-                        "trade sim spot pending maker {} @ {} still {state} after {}s; dropping tracking",
-                        pending.side.as_str(),
-                        fmt_decimal(pending.price),
-                        SPOT_MAKER_PENDING_TIMEOUT.as_secs(),
-                    );
-                    self.pending_spot_maker = None;
-                    self.stats.skipped += 1;
-                    return true;
-                }
-                debug!(
-                    "trade sim spot pending maker {} @ {} still {state}; polling again next cycle",
-                    pending.side.as_str(),
-                    fmt_decimal(pending.price),
-                );
-                self.stats.skipped += 1;
-                true
-            }
-            Err(error) => {
-                if pending.started_at.elapsed() >= SPOT_MAKER_PENDING_TIMEOUT {
-                    debug!(
-                        "trade sim spot pending maker {} @ {} status poll timed out: {error}",
-                        pending.side.as_str(),
-                        fmt_decimal(pending.price),
-                    );
-                    self.pending_spot_maker = None;
-                } else {
-                    debug!(
-                        "trade sim spot pending maker {} @ {} status poll failed: {error}",
-                        pending.side.as_str(),
-                        fmt_decimal(pending.price),
-                    );
-                }
-                self.stats.skipped += 1;
-                true
-            }
-        }
-    }
-
     async fn trade_spot(&mut self) {
-        if self.poll_pending_spot_maker().await {
-            return;
-        }
         if !self.asset_ready(Asset::Spot) {
             return;
         }
@@ -2415,8 +2220,8 @@ impl Simulator {
             self.stats.skipped += 1;
             return;
         };
-        let taker_side = self.spot_next;
-        let Some(plan) = plan_spot_maker(taker_side, &quote, config.spot_size) else {
+        let side = self.spot_next;
+        let Some(plan) = plan_spot_take(side, &quote, config.spot_size) else {
             self.stats.skipped += 1;
             debug!(
                 "spot {}: no executable BBO bid={} ask={}",
@@ -2426,12 +2231,11 @@ impl Simulator {
         };
         if !config.trading_enabled {
             info!(
-                "[dry-run] spot {} maker {} {} @ {} taker {} (bid={} ask={})",
+                "[dry-run] spot {} {} {} @ {} (bid={} ask={})",
                 config.spot_target,
                 plan.side.as_str(),
                 fmt_decimal(plan.quantity),
                 fmt_decimal(plan.price),
-                taker_side.as_str(),
                 fmt_decimal(quote.best_bid),
                 fmt_decimal(quote.best_ask)
             );
@@ -2450,100 +2254,19 @@ impl Simulator {
             },
             None => None,
         };
-        let maker_order_id = self.next_client_id("spot-maker");
-        let maker = match self
-            .bff
-            .place_spot_maker(
-                &config,
-                &config.spot_target,
-                plan.side,
-                plan.price,
-                plan.quantity,
-                maker_order_id,
-            )
-            .await
-        {
-            Ok(maker) => maker,
-            Err(error) => {
-                if is_mark_unhealthy_error(&error.to_string()) {
-                    self.stats.skipped += 1;
-                    debug!(
-                        "trade sim spot maker {} {} @ {} skipped: mark unavailable ({error})",
-                        plan.side.as_str(),
-                        fmt_decimal(plan.quantity),
-                        fmt_decimal(plan.price)
-                    );
-                    return;
-                }
-                self.asset_failure(Asset::Spot);
-                self.stats.errors += 1;
-                warn!(
-                    "trade sim spot maker {} {} @ {} failed: {error}",
-                    plan.side.as_str(),
-                    fmt_decimal(plan.quantity),
-                    fmt_decimal(plan.price)
-                );
-                return;
-            }
-        };
-        let SpotMakerPlacement {
-            state: maker_state,
-            sequence: maker_sequence,
-            status_path,
-        } = maker;
-        let normalized_maker = normalized_state(&maker_state);
-        let maker_ready = (normalized_maker == "open" && maker_sequence.is_some())
-            || is_filled_state(&maker_state);
-        if !maker_ready {
-            if is_pending_state(&maker_state) {
-                if let Some(status_path) = status_path {
-                    self.pending_spot_maker = Some(PendingSpotMaker {
-                        status_path,
-                        side: plan.side,
-                        price: plan.price,
-                        started_at: Instant::now(),
-                    });
-                    self.stats.skipped += 1;
-                    debug!(
-                        "trade sim spot maker {} {} @ {} still {maker_state}; polling before retrying",
-                        plan.side.as_str(),
-                        fmt_decimal(plan.quantity),
-                        fmt_decimal(plan.price)
-                    );
-                } else {
-                    self.stats.skipped += 1;
-                    debug!(
-                        "trade sim spot maker {} {} @ {} still {maker_state}; retrying next cycle",
-                        plan.side.as_str(),
-                        fmt_decimal(plan.quantity),
-                        fmt_decimal(plan.price)
-                    );
-                }
-                return;
-            }
-            self.asset_failure(Asset::Spot);
-            self.stats.errors += 1;
-            warn!(
-                "trade sim spot maker {} {} @ {} not open: {maker_state}",
-                plan.side.as_str(),
-                fmt_decimal(plan.quantity),
-                fmt_decimal(plan.price)
-            );
-            return;
-        }
-        let taker_order_id = self.next_client_id("spot");
+        let order_id = self.next_client_id("spot");
         let result = self
             .bff
             .place_spot_perp(
                 &config,
                 config.spot_user_id,
                 &config.spot_target,
-                taker_side,
+                plan.side,
                 plan.price,
                 plan.quantity,
                 None,
                 false,
-                taker_order_id,
+                order_id,
             )
             .await;
         let filled = match result {
@@ -2553,12 +2276,11 @@ impl Simulator {
                     normalized.as_str(),
                     "rejected" | "cancelled" | "canceled" | "expired" | "unknown"
                 ) {
-                    self.asset_failure(Asset::Spot);
-                    self.stats.errors += 1;
-                    warn!(
-                        "trade sim spot {} {} {} @ {} taker not filled: {state}",
+                    self.stats.skipped += 1;
+                    debug!(
+                        "trade sim spot {} {} {} @ {} not filled: {state}",
                         config.spot_target,
-                        taker_side.as_str(),
+                        plan.side.as_str(),
                         fmt_decimal(plan.quantity),
                         fmt_decimal(plan.price)
                     );
@@ -2571,12 +2293,11 @@ impl Simulator {
                         self.stats.placed += 1;
                     }
                     debug!(
-                        "trade sim spot {} {} {} @ {} maker={} (bid={} ask={}) -> {state}",
+                        "trade sim spot {} {} {} @ {} (bid={} ask={}) -> {state}",
                         config.spot_target,
-                        taker_side.as_str(),
+                        plan.side.as_str(),
                         fmt_decimal(plan.quantity),
                         fmt_decimal(plan.price),
-                        plan.side.as_str(),
                         fmt_decimal(quote.best_bid),
                         fmt_decimal(quote.best_ask)
                     );
@@ -2589,7 +2310,7 @@ impl Simulator {
                     debug!(
                         "trade sim spot {} {} {} @ {} skipped: mark unavailable ({error})",
                         config.spot_target,
-                        taker_side.as_str(),
+                        plan.side.as_str(),
                         fmt_decimal(plan.quantity),
                         fmt_decimal(plan.price)
                     );
@@ -2599,7 +2320,7 @@ impl Simulator {
                     warn!(
                         "trade sim spot {} {} {} @ {} failed: {error}",
                         config.spot_target,
-                        taker_side.as_str(),
+                        plan.side.as_str(),
                         fmt_decimal(plan.quantity),
                         fmt_decimal(plan.price)
                     );
@@ -2609,27 +2330,6 @@ impl Simulator {
         };
         if filled {
             self.spot_next = self.spot_next.opposite();
-            return;
-        }
-        if let Some(sequence) = maker_sequence {
-            let maker_price = fmt_decimal(plan.price);
-            if let Err(error) = self
-                .bff
-                .cancel_order(
-                    config.spot_user_id,
-                    &config.spot_target,
-                    plan.side.as_str(),
-                    &maker_price,
-                    sequence,
-                )
-                .await
-            {
-                warn!(
-                    "trade sim spot maker cleanup {} @ {} seq={sequence} failed: {error}",
-                    plan.side.as_str(),
-                    maker_price
-                );
-            }
         }
     }
 
@@ -2911,7 +2611,11 @@ impl Simulator {
         if !self.asset_ready(Asset::Options) {
             return;
         }
-        self.refresh_options_contracts().await;
+        if self.options_contracts.is_empty()
+            || self.last_options_refresh.elapsed() >= OPTIONS_REFRESH_INTERVAL
+        {
+            self.refresh_options_contracts().await;
+        }
         if self.config.trading_enabled && self.last_fund_check.elapsed() >= Duration::from_secs(30)
         {
             self.last_fund_check = Instant::now();
@@ -3228,15 +2932,28 @@ mod tests {
     }
 
     #[test]
-    fn spot_maker_posts_one_tick_inside_the_spread() {
-        let buy = plan_spot_maker(Side::Buy, &quote(), dec!(2)).unwrap();
-        assert_eq!(buy.side, Side::Sell);
-        assert_eq!(buy.price, dec!(100.99));
+    fn status_poll_backoff_doubles_to_cap() {
+        assert_eq!(next_status_poll_delay_ms(STATUS_POLL_INITIAL_MS), 100);
+        assert_eq!(next_status_poll_delay_ms(100), 200);
+        assert_eq!(next_status_poll_delay_ms(200), 400);
+        assert_eq!(next_status_poll_delay_ms(400), STATUS_POLL_MAX_MS);
+        assert_eq!(
+            next_status_poll_delay_ms(STATUS_POLL_MAX_MS),
+            STATUS_POLL_MAX_MS
+        );
+        assert_eq!(next_status_poll_delay_ms(u64::MAX), STATUS_POLL_MAX_MS);
+    }
+
+    #[test]
+    fn spot_take_crosses_bbo_and_keeps_size() {
+        let buy = plan_spot_take(Side::Buy, &quote(), dec!(2)).unwrap();
+        assert_eq!(buy.side, Side::Buy);
+        assert_eq!(buy.price, dec!(101));
         assert_eq!(buy.quantity, dec!(2));
 
-        let sell = plan_spot_maker(Side::Sell, &quote(), dec!(2)).unwrap();
-        assert_eq!(sell.side, Side::Buy);
-        assert_eq!(sell.price, dec!(100.01));
+        let sell = plan_spot_take(Side::Sell, &quote(), dec!(2)).unwrap();
+        assert_eq!(sell.side, Side::Sell);
+        assert_eq!(sell.price, dec!(100));
         assert_eq!(sell.quantity, dec!(2));
     }
 
@@ -3261,11 +2978,19 @@ mod tests {
     }
 
     #[test]
-    fn spot_maker_skips_a_one_tick_spread() {
-        let mut quote = quote();
-        quote.best_ask = dec!(100.01);
-        assert!(plan_spot_maker(Side::Buy, &quote, dec!(1)).is_none());
-        assert!(plan_spot_maker(Side::Sell, &quote, dec!(1)).is_none());
+    fn spot_take_caps_to_best_level_and_skips_crossed_books() {
+        let shallow = BookQuote {
+            ask_volume: dec!(0.5),
+            qty_step: dec!(0.1),
+            ..quote()
+        };
+        let plan = plan_spot_take(Side::Buy, &shallow, dec!(2)).unwrap();
+        assert_eq!(plan.quantity, dec!(0.5));
+
+        let mut crossed = quote();
+        crossed.best_ask = dec!(100);
+        assert!(plan_spot_take(Side::Buy, &crossed, dec!(1)).is_none());
+        assert!(plan_spot_take(Side::Sell, &crossed, dec!(1)).is_none());
     }
 
     #[test]
@@ -3291,7 +3016,7 @@ mod tests {
     fn plans_skip_when_the_required_book_side_is_empty() {
         let mut bid_missing = quote();
         bid_missing.best_bid = dec!(0);
-        assert!(plan_spot_maker(Side::Sell, &bid_missing, dec!(1)).is_none());
+        assert!(plan_spot_take(Side::Sell, &bid_missing, dec!(1)).is_none());
         // A flat buy only needs the ask; closing a long still needs the bid.
         assert!(
             plan_position_trade(&bid_missing, Decimal::ZERO, Side::Buy, dec!(1), true, false)

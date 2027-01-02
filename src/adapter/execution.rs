@@ -42,9 +42,9 @@ use crate::{
         http::{DemoHttpClient, VenueError},
         model::{
             AssetsResponse, DeskOrder, EventId, EventsResponse, MatchEvent, NewLimitOrder,
-            OpenOrderRow, OrderIntentResponse, StateResponse, WriteResponse,
-            is_maker_owned_client_id, is_maker_owned_client_id_for_tag,
-            is_pending_cancel_order_status, is_terminal_order_status,
+            OpenOrderRow, OrderIntentResponse, OrdersView, WriteResponse, is_maker_owned_client_id,
+            is_maker_owned_client_id_for_tag, is_pending_cancel_order_status,
+            is_terminal_order_status,
         },
         private_ws::{
             DeskPrivateEvent, SharedEventCursor, StreamHealth, run_desk_private_stream,
@@ -65,6 +65,12 @@ const DISCONNECTED_ACCOUNT_RECONCILE_MS: u64 = 1_000;
 const ORPHAN_SWEEP_MS: u64 = 30_000;
 const AMBIGUOUS_SUBMIT_RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 const AMBIGUOUS_SUBMIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+// Intent status is a read of the BFF/ledger. Polling it every 2ms generated
+// tens of requests per second while an intent was still pending or dead; a
+// bounded exponential delay keeps latency low for fast intents without
+// flooding the terminal.
+const INTENT_POLL_INITIAL_MS: u64 = 50;
+const INTENT_POLL_MAX_MS: u64 = 250;
 /// A submit that timed out or hit a 5xx remains pending until the venue
 /// answers; after a venue outage that answer may never arrive through the
 /// original HTTP request. Reconcile those orders by client id and close them
@@ -103,7 +109,7 @@ struct ExecutionState {
     last_account_json: Option<String>,
     base_currency: Option<Currency>,
     quote_currency: Option<Currency>,
-    state_cache: Option<(Instant, StateResponse)>,
+    open_orders_cache: Option<(Instant, OrdersView)>,
     query_order_failures: u32,
     query_order_backoff_until: Option<Instant>,
     /// Events observed for an engine sequence before the submit intent bound
@@ -349,6 +355,7 @@ impl DemoExecutionClient {
             leverage: derivative.then_some(leverage).flatten(),
             maker_fee_rate: "0".to_string(),
             taker_fee_rate: "0".to_string(),
+            wait_ms: None,
         };
         let outcome = place_limit_with_reconcile_serialized(
             &http,
@@ -413,6 +420,7 @@ impl DemoExecutionClient {
                 leverage: derivative.then_some(leverage).flatten(),
                 maker_fee_rate: "0".to_string(),
                 taker_fee_rate: "0".to_string(),
+                wait_ms: None,
             });
         }
 
@@ -817,7 +825,7 @@ impl ExecutionClient for DemoExecutionClient {
         self.stop_tasks();
         let mut state = self.state.lock().expect("execution state poisoned");
         state.cursor.set(None);
-        state.state_cache = None;
+        state.open_orders_cache = None;
         state.query_order_failures = 0;
         state.query_order_backoff_until = None;
         state.pending_events.clear();
@@ -1356,13 +1364,20 @@ impl ExecutionClient for DemoExecutionClient {
                     format!("mm-amend-{}", UUID4::new()),
                 )
                 .await;
-            let pending_intent_id = match &response {
-                // The venue may answer `202 pending_amend`; the intent ID is
-                // still valid and must be polled until the amend completes,
-                // because the resting order only gets its new engine
-                // sequence at that point.
-                Ok(response) if response.rejection_reason().is_none() => response.intent_id.clone(),
-                _ => None,
+            let settled_sequence = response.as_ref().ok().and_then(settled_response_sequence);
+            let pending_intent_id = if settled_sequence.is_some() {
+                None
+            } else {
+                match &response {
+                    // The venue may answer `202 pending_amend`; the intent ID
+                    // is still valid and must be polled until the amend
+                    // completes, because the resting order only gets its new
+                    // engine sequence at that point.
+                    Ok(response) if response.rejection_reason().is_none() => {
+                        response.intent_id.clone()
+                    }
+                    _ => None,
+                }
             };
             if let Some(intent_id) = pending_intent_id.as_deref() {
                 let mut state = state.lock().expect("execution state poisoned");
@@ -1497,16 +1512,13 @@ impl ExecutionClient for DemoExecutionClient {
                         return Ok(());
                     }
                     if let Some(intent) = &intent
-                        && (matches!(intent.state.as_str(), "rejected" | "failed" | "error")
-                            || matches!(
-                                intent.amend.as_deref(),
-                                Some("rejected" | "failed" | "error")
-                            ))
+                        && (is_failed_order_state(&intent.state)
+                            || is_failed_outbox_state(intent.amend.as_deref()))
                     {
                         let reason = intent
                             .amend
                             .as_deref()
-                            .filter(|value| matches!(*value, "rejected" | "failed" | "error"))
+                            .filter(|value| is_failed_outbox_state(Some(value)))
                             .unwrap_or(intent.state.as_str());
                         clear_pending_amend(&state, &cmd.client_order_id, token);
                         emitter.emit_order_modify_rejected(
@@ -1518,7 +1530,8 @@ impl ExecutionClient for DemoExecutionClient {
                         );
                         return Ok(());
                     }
-                    let new_sequence = resolved_sequence
+                    let new_sequence = settled_sequence
+                        .or(resolved_sequence)
                         .or_else(|| intent.as_ref().and_then(|intent| intent.engine_sequence))
                         .or(response.sequence)
                         .unwrap_or(latest_venue_order_id.as_str().parse()?);
@@ -1733,22 +1746,22 @@ async fn build_order_status_report(
             let state = state.lock().expect("execution state poisoned");
             (
                 state
-                    .state_cache
+                    .open_orders_cache
                     .as_ref()
                     .filter(|(at, _)| now.duration_since(*at) < Duration::from_millis(500))
                     .map(|(_, snapshot)| snapshot.clone()),
                 state.query_order_backoff_until,
             )
         };
-        let state_snapshot = if let Some(snapshot) = cached {
+        let orders_snapshot = if let Some(snapshot) = cached {
             Some(snapshot)
         } else if backoff_until.is_some_and(|until| now < until) {
             None
         } else {
-            match http.state(200).await {
+            match http.open_orders().await {
                 Ok(snapshot) => {
                     let mut state = state.lock().expect("execution state poisoned");
-                    state.state_cache = Some((Instant::now(), snapshot.clone()));
+                    state.open_orders_cache = Some((Instant::now(), snapshot.clone()));
                     state.query_order_failures = 0;
                     state.query_order_backoff_until = None;
                     Some(snapshot)
@@ -1764,19 +1777,18 @@ async fn build_order_status_report(
                         || state.query_order_failures.is_multiple_of(20)
                     {
                         log::warn!(
-                            "query_order state unavailable ({} consecutive): {error}",
+                            "query_order open orders unavailable ({} consecutive): {error}",
                             state.query_order_failures
                         );
                     } else {
-                        log::debug!("query_order state unavailable: {error}");
+                        log::debug!("query_order open orders unavailable: {error}");
                     }
                     None
                 }
             }
         };
-        if let Some(desk_order) = state_snapshot.as_ref().and_then(|snapshot| {
+        if let Some(desk_order) = orders_snapshot.as_ref().and_then(|snapshot| {
             snapshot
-                .orders
                 .items
                 .iter()
                 .find(|item| item.order.sequence == sequence)
@@ -1902,26 +1914,37 @@ enum IntentOperation {
     Amend,
 }
 
+fn is_failed_outbox_state(value: Option<&str>) -> bool {
+    matches!(
+        value,
+        Some("rejected" | "failed" | "error" | "dead" | "quarantined")
+    )
+}
+
+fn is_failed_order_state(state: &str) -> bool {
+    matches!(
+        state,
+        "rejected" | "failed" | "error" | "dead" | "quarantined"
+    )
+}
+
+fn next_intent_poll_delay_ms(delay_ms: u64) -> u64 {
+    delay_ms
+        .saturating_mul(2)
+        .clamp(INTENT_POLL_INITIAL_MS, INTENT_POLL_MAX_MS)
+}
+
 fn intent_complete(
     intent: &OrderIntentResponse,
     operation: IntentOperation,
     previous_sequence: Option<u64>,
 ) -> bool {
     let operation_error = match operation {
-        IntentOperation::Submit => matches!(
-            intent.submit.as_deref(),
-            Some("rejected" | "failed" | "error")
-        ),
-        IntentOperation::Cancel => matches!(
-            intent.cancel.as_deref(),
-            Some("rejected" | "failed" | "error")
-        ),
-        IntentOperation::Amend => matches!(
-            intent.amend.as_deref(),
-            Some("rejected" | "failed" | "error")
-        ),
+        IntentOperation::Submit => is_failed_outbox_state(intent.submit.as_deref()),
+        IntentOperation::Cancel => is_failed_outbox_state(intent.cancel.as_deref()),
+        IntentOperation::Amend => is_failed_outbox_state(intent.amend.as_deref()),
     };
-    if matches!(intent.state.as_str(), "rejected" | "failed" | "error") || operation_error {
+    if is_failed_order_state(&intent.state) || operation_error {
         return true;
     }
     match operation {
@@ -1949,6 +1972,22 @@ fn intent_complete(
                             .is_some_and(|sequence| Some(sequence) != previous_sequence)))
         }
     }
+}
+
+/// A write that already carries the engine sequence and is not pending can be
+/// applied directly. The BFF's bounded `wait_ms` long-poll returns this shape
+/// for ledger intents, avoiding client-side `/orders/{id}` polling.
+fn settled_response_sequence(response: &WriteResponse) -> Option<u64> {
+    if response.is_pending() || response.rejection_reason().is_some() {
+        return None;
+    }
+    if matches!(
+        response.state.as_deref(),
+        Some("pending_submit" | "pending_amend" | "pending_cancel" | "pending_new" | "unknown")
+    ) {
+        return None;
+    }
+    response.sequence
 }
 
 fn missing_ledger_intent(reason: &str) -> bool {
@@ -1995,7 +2034,7 @@ fn schedule_orphan_cleanup(
         // removing anything, so the fresh order can never be cancelled.
         for _ in 0..12 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let Ok(venue_state) = http.state(10).await else {
+            let Ok(open_orders) = http.open_orders().await else {
                 continue;
             };
             let tracked: HashSet<String> = {
@@ -2007,8 +2046,7 @@ fn schedule_orphan_cleanup(
                     .map(|venue_order_id| venue_order_id.to_string())
                     .collect()
             };
-            let at_level: Vec<_> = venue_state
-                .orders
+            let at_level: Vec<_> = open_orders
                 .items
                 .iter()
                 .filter(|desk_order| {
@@ -2037,8 +2075,7 @@ fn schedule_orphan_cleanup(
             // Restrict cleanup to this strategy's own client-order tag so a
             // second strategy sharing the account (maker/scalper) is untouched.
             let tolerance = price_value * Decimal::new(5, 3);
-            let orphans: Vec<_> = venue_state
-                .orders
+            let orphans: Vec<_> = open_orders
                 .items
                 .iter()
                 .filter(|desk_order| {
@@ -2374,14 +2411,9 @@ async fn apply_intent_outcome(
     intent: OrderIntentResponse,
     derivative: bool,
 ) {
-    if matches!(intent.state.as_str(), "rejected" | "failed" | "error")
-        || matches!(
-            intent.submit.as_deref(),
-            Some("rejected" | "failed" | "error")
-        )
-    {
+    if is_failed_order_state(&intent.state) || is_failed_outbox_state(intent.submit.as_deref()) {
         let reason = match intent.submit.as_deref() {
-            Some(value) if matches!(value, "rejected" | "failed" | "error") => value.to_string(),
+            Some(value) if is_failed_outbox_state(Some(value)) => value.to_string(),
             _ => intent.state,
         };
         DemoExecutionClient::reject_submit(state, emitter, client_order_id, &reason);
@@ -2420,6 +2452,10 @@ async fn apply_submit_outcome(
         && !response.is_pending()
     {
         DemoExecutionClient::reject_submit(state, emitter, client_order_id, &reason);
+        return;
+    }
+    if let Some(sequence) = settled_response_sequence(&response) {
+        DemoExecutionClient::accept_order(state, emitter, client_order_id, sequence);
         return;
     }
 
@@ -2514,6 +2550,7 @@ async fn wait_for_intent(
     // after a successful submit. Allow a short grace window for a retry
     // instead of rejecting a healthy order.
     let not_found_grace = started + Duration::from_millis(500);
+    let mut poll_delay_ms = INTENT_POLL_INITIAL_MS;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -2541,7 +2578,8 @@ async fn wait_for_intent(
         if remaining.is_zero() {
             bail!("intent {intent_id} did not complete within 5 seconds");
         }
-        tokio::time::sleep(Duration::from_millis(2).min(remaining)).await;
+        tokio::time::sleep(Duration::from_millis(poll_delay_ms).min(remaining)).await;
+        poll_delay_ms = next_intent_poll_delay_ms(poll_delay_ms);
     }
 }
 
@@ -2572,9 +2610,8 @@ async fn resolve_venue_sequence(
 ) -> Option<u64> {
     let target = price.as_decimal();
     for _ in 0..10 {
-        if let Ok(state) = http.state(20).await {
-            let sequences: Vec<u64> = state
-                .orders
+        if let Ok(open_orders) = http.open_orders().await {
+            let sequences: Vec<u64> = open_orders
                 .items
                 .iter()
                 .filter(|desk_order| desk_order.order.side == side)
@@ -2883,9 +2920,8 @@ async fn sweep_untracked_orders(
     state: SharedState,
     maker_order_tag: Option<&str>,
 ) -> Result<()> {
-    let venue_state = http.state(50).await?;
-    let venue_sequences: HashSet<u64> = venue_state
-        .orders
+    let open_orders = http.open_orders().await?;
+    let venue_sequences: HashSet<u64> = open_orders
         .items
         .iter()
         .map(|desk_order| desk_order.order.sequence)
@@ -2940,7 +2976,7 @@ async fn sweep_untracked_orders(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
     let mut cancelled = 0;
-    for desk_order in venue_state.orders.items {
+    for desk_order in open_orders.items {
         let order = &desk_order.order;
         if tracked.contains(&order.sequence)
             || !is_live_maker_desk_order(&desk_order, maker_order_tag)
@@ -3914,6 +3950,99 @@ mod tests {
     }
 
     #[test]
+    fn settled_write_response_with_sequence_skips_intent_polling() {
+        let settled: WriteResponse = serde_json::from_value(serde_json::json!({
+            "sequence": 42,
+            "events": [],
+            "error": null,
+            "intent_id": "intent-1",
+            "state": "open",
+            "status": "NEW"
+        }))
+        .unwrap();
+        assert_eq!(settled_response_sequence(&settled), Some(42));
+        let pending: WriteResponse = serde_json::from_value(serde_json::json!({
+            "sequence": 42,
+            "events": [],
+            "error": null,
+            "intent_id": "intent-1",
+            "state": "pending_amend"
+        }))
+        .unwrap();
+        assert_eq!(settled_response_sequence(&pending), None);
+        let rejected: WriteResponse = serde_json::from_value(serde_json::json!({
+            "sequence": 42,
+            "events": [],
+            "error": "amend_rejected",
+            "intent_id": "intent-1",
+            "state": "open"
+        }))
+        .unwrap();
+        assert_eq!(settled_response_sequence(&rejected), None);
+    }
+
+    #[test]
+    fn dead_and_quarantined_outbox_states_complete_immediately() {
+        let intent =
+            |state: &str, submit: Option<&str>, cancel: Option<&str>, amend: Option<&str>| {
+                OrderIntentResponse {
+                    intent_id: "intent-1".into(),
+                    state: state.into(),
+                    engine_sequence: None,
+                    cancel_pending: Some(false),
+                    amend_pending: Some(false),
+                    submit: submit.map(str::to_string),
+                    cancel: cancel.map(str::to_string),
+                    amend: amend.map(str::to_string),
+                }
+            };
+        for (intent, operation) in [
+            (
+                intent("unknown", Some("dead"), None, None),
+                IntentOperation::Submit,
+            ),
+            (
+                intent("unknown", Some("quarantined"), None, None),
+                IntentOperation::Submit,
+            ),
+            (
+                intent("open", Some("done"), Some("dead"), None),
+                IntentOperation::Cancel,
+            ),
+            (
+                intent("open", Some("done"), Some("quarantined"), None),
+                IntentOperation::Cancel,
+            ),
+            (
+                intent("open", Some("done"), None, Some("dead")),
+                IntentOperation::Amend,
+            ),
+            (
+                intent("open", Some("done"), None, Some("quarantined")),
+                IntentOperation::Amend,
+            ),
+        ] {
+            assert!(intent_complete(&intent, operation, None));
+        }
+        assert!(!is_failed_order_state("unknown"));
+        assert!(is_failed_order_state("rejected"));
+        assert!(!is_failed_outbox_state(Some("pending")));
+        assert!(!is_failed_outbox_state(Some("done")));
+    }
+
+    #[test]
+    fn intent_poll_backoff_doubles_to_cap() {
+        assert_eq!(next_intent_poll_delay_ms(INTENT_POLL_INITIAL_MS), 100);
+        assert_eq!(next_intent_poll_delay_ms(100), 200);
+        assert_eq!(next_intent_poll_delay_ms(200), INTENT_POLL_MAX_MS);
+        assert_eq!(
+            next_intent_poll_delay_ms(INTENT_POLL_MAX_MS),
+            INTENT_POLL_MAX_MS
+        );
+        assert_eq!(next_intent_poll_delay_ms(u64::MAX), INTENT_POLL_MAX_MS);
+    }
+
+    #[test]
     fn missing_ledger_intent_covers_perp_orders() {
         assert!(missing_ledger_intent("no perp order for sequence 200"));
         assert!(missing_ledger_intent("no spot order for sequence 7"));
@@ -4590,6 +4719,7 @@ mod tests {
             leverage: None,
             maker_fee_rate: "0".into(),
             taker_fee_rate: "0".into(),
+            wait_ms: None,
         };
         let outcome = place_limit_with_reconcile(&client, request, false).await;
         match outcome {

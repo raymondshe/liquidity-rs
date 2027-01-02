@@ -202,12 +202,9 @@ async fn main() -> Result<()> {
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
-                    match position_http.state(20).await {
-                        Ok(venue) => {
-                            let position = venue
-                                .perp
-                                .as_ref()
-                                .and_then(|perp| perp.net_position(user_id));
+                    match position_http.perp_account().await {
+                        Ok(perp) => {
+                            let position = perp.net_position(user_id);
                             if let Some(position) = position {
                                 let mut guard =
                                     position_state.lock().expect("venue position sync poisoned");
@@ -257,11 +254,8 @@ async fn main() -> Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
-                match position_http.state(20).await {
-                    Ok(venue) => {
-                        let Some(perp) = venue.perp.as_ref() else {
-                            continue;
-                        };
+                match position_http.perp_account().await {
+                    Ok(perp) => {
                         let Some(position) = perp.net_position(user_id) else {
                             continue;
                         };
