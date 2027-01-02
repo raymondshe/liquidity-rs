@@ -43,7 +43,8 @@ use crate::{
         model::{
             AssetsResponse, DeskOrder, EventId, EventsResponse, MatchEvent, NewLimitOrder,
             OpenOrderRow, OrderIntentResponse, StateResponse, WriteResponse,
-            is_maker_owned_client_id, is_pending_cancel_order_status, is_terminal_order_status,
+            is_maker_owned_client_id, is_maker_owned_client_id_for_tag,
+            is_pending_cancel_order_status, is_terminal_order_status,
         },
         private_ws::{
             DeskPrivateEvent, SharedEventCursor, StreamHealth, run_desk_private_stream,
@@ -585,6 +586,7 @@ impl DemoExecutionClient {
         causation_id: UUID4,
         write_lock: Option<PathBuf>,
         write_queue: Arc<AsyncMutex<()>>,
+        maker_order_tag: Option<String>,
     ) -> Result<()> {
         let client_order_id = order.client_order_id();
         // A pending amend has already released the cross-process venue lease
@@ -648,7 +650,13 @@ impl DemoExecutionClient {
             Ok(response) => response,
             Err(VenueError::Api { message, .. }) if missing_ledger_intent(&message) => {
                 forget_vanished_order(&state, &emitter, &order, venue_order_id, &message);
-                schedule_orphan_cleanup(http.clone(), Arc::clone(&state), &side, &price);
+                schedule_orphan_cleanup(
+                    http.clone(),
+                    Arc::clone(&state),
+                    &side,
+                    &price,
+                    maker_order_tag.clone(),
+                );
                 return Ok(());
             }
             Err(VenueError::Api { message, .. }) => {
@@ -678,7 +686,13 @@ impl DemoExecutionClient {
         {
             if missing_ledger_intent(&reason) {
                 forget_vanished_order(&state, &emitter, &order, venue_order_id, &reason);
-                schedule_orphan_cleanup(http.clone(), Arc::clone(&state), &side, &price);
+                schedule_orphan_cleanup(
+                    http.clone(),
+                    Arc::clone(&state),
+                    &side,
+                    &price,
+                    maker_order_tag.clone(),
+                );
             } else {
                 emitter.emit_order_cancel_rejected(
                     &order,
@@ -862,6 +876,7 @@ impl ExecutionClient for DemoExecutionClient {
             Arc::clone(&self.state),
             self.config.trading_enabled,
             self.config.perpetual,
+            self.config.maker_order_tag.clone(),
             event_rx,
             shutdown_rx,
         )));
@@ -1042,6 +1057,7 @@ impl ExecutionClient for DemoExecutionClient {
                 cmd.command_id,
                 write_lock,
                 write_queue,
+                self.config.maker_order_tag.clone(),
             ),
         );
         Ok(())
@@ -1268,6 +1284,7 @@ impl ExecutionClient for DemoExecutionClient {
         let state = Arc::clone(&self.state);
         let write_lock = self.write_lock.clone();
         let write_queue = self.write_queue.clone();
+        let maker_order_tag = self.config.maker_order_tag.clone();
         self.spawn_task("modify_order", async move {
             let (queue_guard, write_guard) =
                 match DemoExecutionClient::acquire_write_access(&write_queue, &write_lock).await {
@@ -1466,6 +1483,7 @@ impl ExecutionClient for DemoExecutionClient {
                                 Arc::clone(&state),
                                 order_side_name(order.order_side())?,
                                 &requested_price.to_string(),
+                                maker_order_tag.clone(),
                             );
                         } else {
                             emitter.emit_order_modify_rejected(
@@ -1563,6 +1581,7 @@ impl ExecutionClient for DemoExecutionClient {
                         Arc::clone(&state),
                         order_side_name(order.order_side())?,
                         &requested_price.to_string(),
+                        maker_order_tag,
                     );
                 }
                 Err(VenueError::Api { message, .. }) => {
@@ -1960,7 +1979,13 @@ fn is_risk_halt(message: &str) -> bool {
 /// order: if the replacement has not landed yet, a leftover order may still
 /// rest there under a sequence we no longer track. Only untracked sequences
 /// are cancelled, so a freshly resubmitted order is never touched.
-fn schedule_orphan_cleanup(http: DemoHttpClient, state: SharedState, side: &str, price: &str) {
+fn schedule_orphan_cleanup(
+    http: DemoHttpClient,
+    state: SharedState,
+    side: &str,
+    price: &str,
+    maker_order_tag: Option<String>,
+) {
     let side = side.to_string();
     let Ok(price_value) = price.parse::<Decimal>() else {
         return;
@@ -1986,7 +2011,9 @@ fn schedule_orphan_cleanup(http: DemoHttpClient, state: SharedState, side: &str,
                 .orders
                 .items
                 .iter()
-                .filter(|desk_order| is_live_maker_desk_order(desk_order))
+                .filter(|desk_order| {
+                    is_live_maker_desk_order(desk_order, maker_order_tag.as_deref())
+                })
                 .map(|desk_order| &desk_order.order)
                 .filter(|order| {
                     order.side == side
@@ -2007,14 +2034,16 @@ fn schedule_orphan_cleanup(http: DemoHttpClient, state: SharedState, side: &str,
                 continue;
             }
             // The venue may have applied an amend at a neighbouring price.
-            // User 1 is dedicated to this bot, so remove untracked orders on
-            // the same side within 0.5% of the affected level.
+            // Restrict cleanup to this strategy's own client-order tag so a
+            // second strategy sharing the account (maker/scalper) is untouched.
             let tolerance = price_value * Decimal::new(5, 3);
             let orphans: Vec<_> = venue_state
                 .orders
                 .items
                 .iter()
-                .filter(|desk_order| is_live_maker_desk_order(desk_order))
+                .filter(|desk_order| {
+                    is_live_maker_desk_order(desk_order, maker_order_tag.as_deref())
+                })
                 .map(|desk_order| &desk_order.order)
                 .filter(|order| order.side == side)
                 .filter(|order| !tracked.contains(&order.sequence.to_string()))
@@ -2442,8 +2471,12 @@ async fn apply_submit_outcome(
     }
 }
 
-fn is_live_maker_desk_order(desk_order: &DeskOrder) -> bool {
-    is_maker_owned_client_id(desk_order.client_order_id.as_deref())
+fn is_live_maker_desk_order(desk_order: &DeskOrder, maker_order_tag: Option<&str>) -> bool {
+    let owned = match maker_order_tag {
+        Some(tag) => is_maker_owned_client_id_for_tag(desk_order.client_order_id.as_deref(), tag),
+        None => is_maker_owned_client_id(desk_order.client_order_id.as_deref()),
+    };
+    owned
         && !desk_order
             .status
             .as_deref()
@@ -2566,12 +2599,14 @@ async fn resolve_venue_sequence(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn poll_execution_state(
     http: DemoHttpClient,
     emitter: ExecutionEventEmitter,
     state: SharedState,
     sweep_orphans: bool,
     derivative: bool,
+    maker_order_tag: Option<String>,
     mut private_events: mpsc::Receiver<DeskPrivateEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -2697,7 +2732,12 @@ async fn poll_execution_state(
                 account_deadline = tokio::time::Instant::now() + Duration::from_millis(delay);
             }
             _ = tokio::time::sleep_until(orphan_deadline), if sweep_orphans => {
-                if let Err(error) = sweep_untracked_orders(http.clone(), &emitter, Arc::clone(&state)).await {
+                if let Err(error) = sweep_untracked_orders(
+                    http.clone(),
+                    &emitter,
+                    Arc::clone(&state),
+                    maker_order_tag.as_deref(),
+                ).await {
                     log::debug!("orphan sweep failed: {error}");
                 }
                 orphan_deadline = tokio::time::Instant::now() + Duration::from_millis(ORPHAN_SWEEP_MS);
@@ -2841,6 +2881,7 @@ async fn sweep_untracked_orders(
     http: DemoHttpClient,
     emitter: &ExecutionEventEmitter,
     state: SharedState,
+    maker_order_tag: Option<&str>,
 ) -> Result<()> {
     let venue_state = http.state(50).await?;
     let venue_sequences: HashSet<u64> = venue_state
@@ -2901,7 +2942,9 @@ async fn sweep_untracked_orders(
     let mut cancelled = 0;
     for desk_order in venue_state.orders.items {
         let order = &desk_order.order;
-        if tracked.contains(&order.sequence) || !is_live_maker_desk_order(&desk_order) {
+        if tracked.contains(&order.sequence)
+            || !is_live_maker_desk_order(&desk_order, maker_order_tag)
+        {
             continue;
         }
         let Some(timestamp) = order.timestamp else {
@@ -4649,25 +4692,33 @@ mod tests {
             status: status.map(ToOwned::to_owned),
             client_order_id: client_id.map(ToOwned::to_owned),
         };
-        assert!(is_live_maker_desk_order(&desk(
-            Some("O-20261229-005631-001-001-1"),
-            Some("NEW")
-        )));
-        assert!(!is_live_maker_desk_order(&desk(
-            Some("trade-sim-spot-1-1"),
-            Some("NEW")
-        )));
-        assert!(!is_live_maker_desk_order(&desk(
-            Some("seq-19"),
-            Some("NEW")
-        )));
-        assert!(!is_live_maker_desk_order(&desk(
-            Some("O-20261229-005631-001-001-1"),
-            Some("FILLED")
-        )));
-        assert!(!is_live_maker_desk_order(&desk(
-            Some("O-20261229-005631-001-001-1"),
-            Some("PENDING_CANCEL")
-        )));
+        assert!(is_live_maker_desk_order(
+            &desk(Some("O-20261229-005631-001-001-1"), Some("NEW")),
+            Some("001")
+        ));
+        assert!(!is_live_maker_desk_order(
+            &desk(Some("O-20261229-005631-001-002-1"), Some("NEW")),
+            Some("001")
+        ));
+        assert!(is_live_maker_desk_order(
+            &desk(Some("O-20261229-005631-001-002-1"), Some("NEW")),
+            Some("002")
+        ));
+        assert!(!is_live_maker_desk_order(
+            &desk(Some("trade-sim-spot-1-1"), Some("NEW")),
+            Some("001")
+        ));
+        assert!(!is_live_maker_desk_order(
+            &desk(Some("seq-19"), Some("NEW")),
+            Some("001")
+        ));
+        assert!(!is_live_maker_desk_order(
+            &desk(Some("O-20261229-005631-001-001-1"), Some("FILLED")),
+            Some("001")
+        ));
+        assert!(!is_live_maker_desk_order(
+            &desk(Some("O-20261229-005631-001-001-1"), Some("PENDING_CANCEL")),
+            Some("001")
+        ));
     }
 }

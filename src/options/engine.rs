@@ -91,7 +91,7 @@ impl OptionsConfig {
             max_expiries,
             expiry_horizon_ms,
             expiry_cutoff_ms,
-            user_id: parse_env("OPTIONS_USER_ID", "9003")?,
+            user_id: parse_env("OPTIONS_USER_ID", "4")?,
             order_size: parse_env("OPTIONS_ORDER_SIZE", "1")?,
             max_position: parse_env("OPTIONS_MAX_POSITION", "2")?,
             edge_bps: parse_env("OPTIONS_EDGE_BPS", "30")?,
@@ -109,7 +109,8 @@ impl OptionsConfig {
             max_open_orders: parse_env("OPTIONS_MAX_OPEN_ORDERS", "400")?,
             reconcile_every: parse_env("OPTIONS_RECONCILE_EVERY", "5")?,
         };
-        if config.order_size <= Decimal::ZERO
+        if config.user_id == 0
+            || config.order_size <= Decimal::ZERO
             || config.max_position < config.order_size
             || config.edge_bps < Decimal::ZERO
             || config.tick <= Decimal::ZERO

@@ -28,7 +28,7 @@ use liquidity_rs::{
     strategy::{SpotMarketMaker, SpotMarketMakerConfig},
     venue::{
         http::DemoHttpClient,
-        model::{is_maker_owned_client_id, is_pending_cancel_order_status},
+        model::{is_maker_owned_client_id_for_tag, is_pending_cancel_order_status},
     },
 };
 
@@ -139,8 +139,12 @@ async fn main() -> Result<()> {
         bail!("no fallback fair price available; set MM_FALLBACK_FAIR_PRICE")
     };
 
+    let maker_order_tag = match config.strategy {
+        StrategyMode::Maker => "001",
+        StrategyMode::Scalp => "002",
+    };
     if config.market_maker.trading_enabled && config.market_maker.cancel_stale_on_start {
-        cancel_stale_orders(&bootstrap).await;
+        cancel_stale_orders(&bootstrap, maker_order_tag).await;
     }
 
     let quote_tick: Decimal = state.symbol.config.price_tick.parse()?;
@@ -277,6 +281,7 @@ async fn main() -> Result<()> {
     );
     client_config.leverage =
         (config.strategy == StrategyMode::Scalp).then_some(config.scalp.leverage);
+    client_config.maker_order_tag = Some(maker_order_tag.to_string());
     client_config.reference_price = reference_price;
     let stdout_level = std::env::var("LIQUIDITY_LOG_LEVEL")
         .ok()
@@ -361,7 +366,7 @@ async fn main() -> Result<()> {
 /// starts. Without this a restart would stack a second ladder on the book.
 ///
 /// Runs before `LiveNode` initializes logging, so it reports on stderr.
-async fn cancel_stale_orders(client: &DemoHttpClient) {
+async fn cancel_stale_orders(client: &DemoHttpClient, maker_order_tag: &str) {
     for attempt in 0..4 {
         let state = match client.state(20).await {
             Ok(state) => state,
@@ -380,10 +385,17 @@ async fn cancel_stale_orders(client: &DemoHttpClient) {
                     .owner_id
                     .is_none_or(|owner| owner == client.user_id())
             })
-            // Only this maker's own Nautilus client ids. Simulators sharing
-            // the account use `trade-sim-*`; legacy `seq-*` / `shard-*` rows
-            // are not ours to cancel. Pending cancels are already in flight.
-            .filter(|desk_order| is_maker_owned_client_id(desk_order.client_order_id.as_deref()))
+            // Only this strategy's own Nautilus client ids. Simulators
+            // sharing the account use `trade-sim-*`, and another strategy
+            // sharing the account has a different order tag; legacy `seq-*` /
+            // `shard-*` rows are not ours to cancel. Pending cancels are
+            // already in flight.
+            .filter(|desk_order| {
+                is_maker_owned_client_id_for_tag(
+                    desk_order.client_order_id.as_deref(),
+                    maker_order_tag,
+                )
+            })
             .filter(|desk_order| {
                 !desk_order
                     .status

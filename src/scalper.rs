@@ -91,7 +91,9 @@ impl ScalpStrategyConfig {
         Self {
             base: StrategyConfig {
                 strategy_id: Some(StrategyId::from("PERP_SCALP-001")),
-                order_id_tag: Some("001".to_string()),
+                // Distinct from the perp maker's `001` so both can share the
+                // perpetual account without colliding client order IDs.
+                order_id_tag: Some("002".to_string()),
                 ..Default::default()
             },
             instrument_id,

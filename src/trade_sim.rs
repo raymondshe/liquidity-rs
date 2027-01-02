@@ -68,7 +68,10 @@ impl Asset {
 #[derive(Clone, Debug)]
 struct SimConfig {
     rest_url: String,
-    user_id: u64,
+    spot_user_id: u64,
+    perp_user_id: u64,
+    options_user_id: u64,
+    delivery_user_id: u64,
     assets: Vec<Asset>,
     interval_ms: u64,
     trading_enabled: bool,
@@ -105,9 +108,24 @@ struct SimConfig {
 impl SimConfig {
     fn from_env() -> Result<Self> {
         let assets = parse_assets(&env_or("SIM_ASSETS", DEFAULT_ASSET_LIST))?;
+        // Keep `SIM_USER_ID` as a legacy fallback when an asset-specific
+        // variable is unset; the per-product defaults are the current scheme.
+        let legacy_user_id = optional_u64_env("SIM_USER_ID")?;
+        let user_id = |name: &str, default: u64| -> Result<u64> {
+            Ok(optional_u64_env(name)?
+                .or(legacy_user_id)
+                .unwrap_or(default))
+        };
+        let spot_user_id = user_id("SIM_SPOT_USER_ID", 1001)?;
+        let perp_user_id = user_id("SIM_PERP_USER_ID", 1002)?;
+        let options_user_id = user_id("SIM_OPTIONS_USER_ID", 4)?;
+        let delivery_user_id = user_id("SIM_DELIVERY_USER_ID", 1003)?;
         let config = Self {
             rest_url: env_or("SIM_REST_URL", "http://127.0.0.1:8080"),
-            user_id: parse_env("SIM_USER_ID", "9002")?,
+            spot_user_id,
+            perp_user_id,
+            options_user_id,
+            delivery_user_id,
             assets,
             interval_ms: parse_env("SIM_INTERVAL_MS", "1000")?,
             trading_enabled: parse_bool_env("SIM_TRADING_ENABLED", true)?,
@@ -144,7 +162,11 @@ impl SimConfig {
             recovery_max_ms: parse_env("SIM_RECOVERY_MAX_MS", "30000")?,
             order_sweep_ms: parse_env("SIM_ORDER_SWEEP_MS", "30000")?,
         };
-        if config.interval_ms == 0
+        if config.spot_user_id == 0
+            || config.perp_user_id == 0
+            || config.options_user_id == 0
+            || config.delivery_user_id == 0
+            || config.interval_ms == 0
             || config.book_depth == 0
             || config.order_wait_ms == 0
             || config.max_option_attempts == 0
@@ -213,6 +235,18 @@ where
         .unwrap_or_else(|_| default.to_string())
         .parse()
         .with_context(|| format!("invalid {name}"))
+}
+
+fn optional_u64_env(name: &str) -> Result<Option<u64>> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(
+            value
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid {name}"))?,
+        )),
+        _ => Ok(None),
+    }
 }
 
 fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
@@ -1331,6 +1365,7 @@ impl Bff {
     async fn place_spot_perp(
         &self,
         config: &SimConfig,
+        user_id: u64,
         target: &str,
         side: Side,
         price: Decimal,
@@ -1341,7 +1376,7 @@ impl Bff {
     ) -> Result<String> {
         let mut body = json!({
             "side": side.as_str(),
-            "user_id": config.user_id,
+            "user_id": user_id,
             "target": target,
             "type": "Limit",
             "tif": "IOC",
@@ -1440,7 +1475,7 @@ impl Bff {
     ) -> Result<SpotMakerPlacement> {
         let body = json!({
             "side": side.as_str(),
-            "user_id": config.user_id,
+            "user_id": config.spot_user_id,
             "target": target,
             "type": "Limit",
             "tif": "GTC",
@@ -1549,7 +1584,7 @@ impl Bff {
     ) -> Result<String> {
         let body = json!({
             "side": plan.side.as_str(),
-            "user_id": config.user_id,
+            "user_id": config.delivery_user_id,
             "target": target,
             "type": "Limit",
             "tif": "IOC",
@@ -1633,7 +1668,7 @@ impl Bff {
         client_order_id: String,
     ) -> Result<String> {
         let body = json!({
-            "user_id": config.user_id,
+            "user_id": config.options_user_id,
             "target": symbol,
             "side": plan.side.as_str(),
             "price": fmt_decimal(plan.price),
@@ -1840,22 +1875,26 @@ impl Simulator {
     /// between cycles so the simulator never stacks stale quotes on itself.
     async fn recover_stale_orders(&mut self) {
         let config = self.config.clone();
-        let mut targets = Vec::new();
+        let mut targets: Vec<(String, u64)> = Vec::new();
         if config.has(Asset::Spot) {
-            targets.push(config.spot_target.clone());
+            targets.push((config.spot_target.clone(), config.spot_user_id));
         }
-        if config.has(Asset::Perp) && !targets.contains(&config.perp_target) {
-            targets.push(config.perp_target.clone());
+        if config.has(Asset::Perp)
+            && !targets
+                .iter()
+                .any(|(target, _)| target == &config.perp_target)
+        {
+            targets.push((config.perp_target.clone(), config.perp_user_id));
         }
         if config.has(Asset::Delivery) {
             for target in &self.delivery_targets {
-                if !targets.contains(target) {
-                    targets.push(target.clone());
+                if !targets.iter().any(|(known, _)| known == target) {
+                    targets.push((target.clone(), config.delivery_user_id));
                 }
             }
         }
-        for target in targets {
-            let orders = match self.bff.open_orders(&target, config.user_id).await {
+        for (target, user_id) in targets {
+            let orders = match self.bff.open_orders(&target, user_id).await {
                 Ok(orders) => orders,
                 Err(error) => {
                     debug!("trade sim stale order scan {target} failed: {error}");
@@ -1869,7 +1908,7 @@ impl Simulator {
                 backend: None,
                 perp: None,
             };
-            let stale = owned_open_orders(&state, config.user_id);
+            let stale = owned_open_orders(&state, user_id);
             if stale.is_empty() {
                 continue;
             }
@@ -1877,18 +1916,12 @@ impl Simulator {
                 "trade sim recovering {} stale {} order(s) for user {}",
                 stale.len(),
                 target,
-                config.user_id
+                user_id
             );
             for order in stale {
                 match self
                     .bff
-                    .cancel_order(
-                        config.user_id,
-                        &target,
-                        &order.side,
-                        &order.price,
-                        order.sequence,
-                    )
+                    .cancel_order(user_id, &target, &order.side, &order.price, order.sequence)
                     .await
                 {
                     Ok(_) => info!(
@@ -1910,10 +1943,13 @@ impl Simulator {
 
     async fn startup(&mut self) -> Result<()> {
         info!(
-            "trade simulator: pid={} url={} user={} assets={:?} interval_ms={} trading_enabled={}",
+            "trade simulator: pid={} url={} users=spot:{} perp:{} delivery:{} options:{} assets={:?} interval_ms={} trading_enabled={}",
             std::process::id(),
             self.config.rest_url,
-            self.config.user_id,
+            self.config.spot_user_id,
+            self.config.perp_user_id,
+            self.config.delivery_user_id,
+            self.config.options_user_id,
             self.config
                 .assets
                 .iter()
@@ -1991,9 +2027,10 @@ impl Simulator {
     async fn ensure_delivery_collateral(&mut self) -> Result<()> {
         self.last_delivery_fund_check = Instant::now();
         let config = self.config.clone();
+        let user_id = config.delivery_user_id;
         let mut checked_bases = HashSet::new();
         for target in self.delivery_targets.clone() {
-            let state = match self.bff.state(&target, 1, config.user_id).await {
+            let state = match self.bff.state(&target, 1, user_id).await {
                 Ok(state) => state,
                 Err(error) => {
                     debug!("delivery collateral state {target} failed: {error}");
@@ -2010,7 +2047,7 @@ impl Simulator {
             }
             let spot_free = match self
                 .bff
-                .asset_free(&config.spot_target, config.user_id, &base)
+                .asset_free(&config.spot_target, user_id, &base)
                 .await
             {
                 Ok(value) => value,
@@ -2032,12 +2069,12 @@ impl Simulator {
             }
             info!(
                 "funding delivery user {} {} with {amount} {base} from spot {} (available={available})",
-                config.user_id, target, config.spot_target
+                user_id, target, config.spot_target
             );
             let transfer_id = format!("trade-sim-delivery-fund-{base}-{}", now_ms());
             if let Err(error) = self
                 .bff
-                .transfer_spot_to_delivery(config.user_id, &target, amount, &transfer_id)
+                .transfer_spot_to_delivery(user_id, &target, amount, &transfer_id)
                 .await
             {
                 warn!("spot->delivery funding transfer for {target} failed: {error:#}");
@@ -2048,7 +2085,7 @@ impl Simulator {
             let mut settled = false;
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Ok(state) = self.bff.state(&target, 1, config.user_id).await {
+                if let Ok(state) = self.bff.state(&target, 1, user_id).await {
                     let now = delivery_available(&state);
                     if now >= expected || now >= config.delivery_min_collateral {
                         info!("delivery collateral {base} now available={now}");
@@ -2130,7 +2167,8 @@ impl Simulator {
         };
         let symbol = first.symbol;
         let config = self.config.clone();
-        let available = self.bff.options_available(config.user_id, &symbol).await?;
+        let user_id = config.options_user_id;
+        let available = self.bff.options_available(user_id, &symbol).await?;
         if available >= config.options_min_collateral {
             return Ok(());
         }
@@ -2141,13 +2179,13 @@ impl Simulator {
             );
             return Ok(());
         }
-        let state = self.bff.state(&symbol, 1, config.user_id).await?;
+        let state = self.bff.state(&symbol, 1, user_id).await?;
         let quote_asset = parse_state_quote(&state)
             .map(|quote| quote.quote_asset)
             .unwrap_or_else(|| self.options_quote_asset.clone());
         let spot_free = self
             .bff
-            .asset_free(&config.spot_target, config.user_id, &quote_asset)
+            .asset_free(&config.spot_target, user_id, &quote_asset)
             .await?;
         let amount = transferable_spot_funds(
             spot_free,
@@ -2163,18 +2201,18 @@ impl Simulator {
         }
         info!(
             "funding options user {} with {amount} {quote_asset} from spot {} (available={available})",
-            config.user_id, config.spot_target
+            user_id, config.spot_target
         );
         let transfer_id = format!("trade-sim-fund-{}", now_ms());
         self.bff
-            .transfer_spot_to_options(config.user_id, &symbol, amount, &transfer_id)
+            .transfer_spot_to_options(user_id, &symbol, amount, &transfer_id)
             .await
             .with_context(|| "spot->options funding transfer")?;
         let target = available + amount - Decimal::new(1, 2);
         let deadline = Instant::now() + Duration::from_millis(config.funding_wait_ms);
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            match self.bff.options_available(config.user_id, &symbol).await {
+            match self.bff.options_available(user_id, &symbol).await {
                 Ok(now) if now >= target || now >= config.options_min_collateral => {
                     info!("options collateral now available={now}");
                     return Ok(());
@@ -2262,7 +2300,7 @@ impl Simulator {
                         match self
                             .bff
                             .cancel_order(
-                                config.user_id,
+                                config.spot_user_id,
                                 &config.spot_target,
                                 pending.side.as_str(),
                                 &fmt_decimal(pending.price),
@@ -2350,7 +2388,7 @@ impl Simulator {
         let config = self.config.clone();
         let state = match self
             .bff
-            .state(&config.spot_target, config.book_depth, config.user_id)
+            .state(&config.spot_target, config.book_depth, config.spot_user_id)
             .await
         {
             Ok(state) => state,
@@ -2499,6 +2537,7 @@ impl Simulator {
             .bff
             .place_spot_perp(
                 &config,
+                config.spot_user_id,
                 &config.spot_target,
                 taker_side,
                 plan.price,
@@ -2578,7 +2617,7 @@ impl Simulator {
             if let Err(error) = self
                 .bff
                 .cancel_order(
-                    config.user_id,
+                    config.spot_user_id,
                     &config.spot_target,
                     plan.side.as_str(),
                     &maker_price,
@@ -2602,7 +2641,7 @@ impl Simulator {
         let config = self.config.clone();
         let state = match self
             .bff
-            .state(&config.perp_target, config.book_depth, config.user_id)
+            .state(&config.perp_target, config.book_depth, config.perp_user_id)
             .await
         {
             Ok(state) => state,
@@ -2619,7 +2658,7 @@ impl Simulator {
         };
         let position = match self
             .bff
-            .perp_position(&config.perp_target, config.user_id)
+            .perp_position(&config.perp_target, config.perp_user_id)
             .await
         {
             Ok(position) => position,
@@ -2679,6 +2718,7 @@ impl Simulator {
             .bff
             .place_spot_perp(
                 &config,
+                config.perp_user_id,
                 &config.perp_target,
                 plan.side,
                 plan.price,
@@ -2745,7 +2785,7 @@ impl Simulator {
         let config = self.config.clone();
         let state = match self
             .bff
-            .state(target, config.book_depth, config.user_id)
+            .state(target, config.book_depth, config.delivery_user_id)
             .await
         {
             Ok(state) => state,
@@ -2920,7 +2960,7 @@ impl Simulator {
         let symbol = contract.symbol.as_str();
         let state = match self
             .bff
-            .state(symbol, config.book_depth, config.user_id)
+            .state(symbol, config.book_depth, config.options_user_id)
             .await
         {
             Ok(state) => state,
@@ -2936,7 +2976,7 @@ impl Simulator {
         self.options_quote_asset = quote.quote_asset.clone();
         let position = match self
             .bff
-            .options_position(config.user_id, symbol, contract.contract_id)
+            .options_position(config.options_user_id, symbol, contract.contract_id)
             .await
         {
             Ok(position) => position,

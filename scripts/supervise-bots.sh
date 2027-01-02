@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Supervise the spot maker, perp maker, delivery maker, options maker and trade simulator.
+# Account mapping: makers use 1 spot, 2 perpetual (maker/scalper), 3 delivery,
+# 4 options; simulators use 1001 spot, 1002 perpetual, 1003 delivery, 4 options.
 # Restarts any exited child and rotates oversized logs on restart.
 set -u
 
@@ -117,14 +119,14 @@ supervise() {
 
 supervise spot-mm liquidity-rs.log \
   env MM_FALLBACK_FAIR_PRICE="${MM_FALLBACK_FAIR_PRICE:-1.3}" \
-  DEMO_USER_ID=9001 MM_TRADING_ENABLED=true LIQUIDITY_LOG_LEVEL=info \
+  DEMO_USER_ID=1 MM_TRADING_ENABLED=true LIQUIDITY_LOG_LEVEL=info \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
 # SPYI follows the venue `<target>@markPrice@1s` stream (quick-spyi-index);
 # MM_SPYI_FAIR_PRICE is only the startup/offline fallback.
 supervise spyi-mm liquidity-rs-spyi.log \
-  env DEMO_TARGET=spyiusd DEMO_USER_ID=1000 MM_TRADING_ENABLED=true \
+  env DEMO_TARGET=spyiusd DEMO_USER_ID=1 MM_TRADING_ENABLED=true \
   MM_FALLBACK_FAIR_PRICE="${MM_SPYI_FAIR_PRICE:-51.06}" \
   MM_ORDER_SIZE=10 MM_MAX_POSITION=1000 MM_HALF_SPREAD=0.01 \
   MM_INVENTORY_SKEW=0.0001 MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=4 \
@@ -135,7 +137,7 @@ supervise spyi-mm liquidity-rs-spyi.log \
 PIDS+=("$!")
 
 supervise perp-mm liquidity-rs-perp.log \
-  env DEMO_USER_ID=9001 DEMO_TARGET=btcusdt-perp MM_TRADING_ENABLED=true \
+  env DEMO_USER_ID=2 DEMO_TARGET=btcusdt-perp MM_TRADING_ENABLED=true \
   MM_ORDER_SIZE=0.001 MM_MAX_POSITION=0.05 MM_HALF_SPREAD=10 \
   MM_INVENTORY_SKEW=200 MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=2 \
   MM_DEPTH_SIZE_GROWTH=1.35 MM_DEPTH_SIZE_JITTER=0.15 MM_DEPTH_REFRESH_MS=4000 \
@@ -148,7 +150,7 @@ PIDS+=("$!")
 # is only the startup/offline fallback. Inventory skew is zero to keep the
 # book mid from feeding back on itself while the mark stream is unavailable.
 supervise xau-mm liquidity-rs-xau.log \
-  env DEMO_TARGET=xauusd DEMO_USER_ID=6 MM_TRADING_ENABLED=true \
+  env DEMO_TARGET=xauusd DEMO_USER_ID=1 MM_TRADING_ENABLED=true \
   MM_FALLBACK_FAIR_PRICE="${MM_XAU_FAIR_PRICE:-3565}" \
   MM_ORDER_SIZE=1 MM_MAX_POSITION=100 MM_HALF_SPREAD=0.5 \
   MM_INVENTORY_SKEW=0 MM_DEPTH_LEVELS=5 MM_DEPTH_STEP_BPS=4 \
@@ -158,11 +160,11 @@ supervise xau-mm liquidity-rs-xau.log \
   ./target/debug/liquidity-rs &
 PIDS+=("$!")
 
-# Perpetual scalper on user 6 (funded through the spot->perp wallet bridge).
-# It keeps tight passive entries around the mark and exits with reduce-only
-# take-profit/IOC. Its PNL is visible on user 6 for tuning.
+# Perpetual scalper shares the perpetual account (user 2), with distinct
+# client order tags so maker/scalper orders cannot collide. It keeps tight
+# passive entries around the mark and exits with reduce-only take-profit/IOC.
 supervise perp-scalp liquidity-rs-perp-scalp.log \
-  env DEMO_USER_ID=6 DEMO_TARGET=btcusdt-perp MM_STRATEGY=scalp MM_TRADING_ENABLED=true \
+  env DEMO_USER_ID=2 DEMO_TARGET=btcusdt-perp MM_STRATEGY=scalp MM_TRADING_ENABLED=true \
   SCALP_ORDER_SIZE=0.001 SCALP_MAX_POSITION=0.02 SCALP_HALF_SPREAD_BPS=0.5 \
   SCALP_TAKE_PROFIT_BPS=1.5 SCALP_STOP_LOSS_BPS=3.0 SCALP_MAX_HOLD_MS=5000 \
   SCALP_REFRESH_MS=200 SCALP_COOLDOWN_MS=500 SCALP_LEVERAGE=5 \
@@ -171,7 +173,7 @@ supervise perp-scalp liquidity-rs-perp-scalp.log \
 PIDS+=("$!")
 
 supervise delivery-mm delivery-mm.log \
-  env DELIVERY_REST_URL=http://127.0.0.1:8080 DELIVERY_USER_ID=9001 \
+  env DELIVERY_REST_URL=http://127.0.0.1:8080 DELIVERY_USER_ID=3 \
   DELIVERY_TRADING_ENABLED=true DELIVERY_ORDER_SIZE=1 DELIVERY_MAX_POSITION=10 \
   DELIVERY_HALF_SPREAD_BPS=2 DELIVERY_INVENTORY_SKEW_BPS=5 \
   DELIVERY_DEPTH_LEVELS=5 DELIVERY_DEPTH_STEP_BPS=2 \
@@ -182,7 +184,9 @@ supervise delivery-mm delivery-mm.log \
 PIDS+=("$!")
 
 supervise trade-sim trade-sim.log \
-  env SIM_ASSETS=spot,perp,options,delivery SIM_USER_ID=9002 SIM_TRADING_ENABLED=true \
+  env SIM_ASSETS=spot,perp,options,delivery \
+  SIM_SPOT_USER_ID=1001 SIM_PERP_USER_ID=1002 \
+  SIM_DELIVERY_USER_ID=1003 SIM_OPTIONS_USER_ID=4 SIM_TRADING_ENABLED=true \
   SIM_SPOT_SIZE=1 SIM_PERP_SIZE=0.001 SIM_PERP_LEVERAGE=5 \
   SIM_OPTIONS_EXPIRY_CUTOFF_SECS=300 \
   SIM_DELIVERY_SIZE=1 SIM_DELIVERY_LEVERAGE=5 \
@@ -192,21 +196,21 @@ supervise trade-sim trade-sim.log \
 PIDS+=("$!")
 
 supervise trade-sim-spyi trade-sim-spyi.log \
-  env SIM_REST_URL=http://127.0.0.1:8080 SIM_USER_ID=1000 SIM_ASSETS=spot \
+  env SIM_REST_URL=http://127.0.0.1:8080 SIM_SPOT_USER_ID=1001 SIM_ASSETS=spot \
   SIM_TRADING_ENABLED=true SIM_SPOT_TARGET=spyiusd SIM_SPOT_SIZE=1 \
   SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
   ./target/debug/trade_sim &
 PIDS+=("$!")
 
 supervise trade-sim-xau trade-sim-xau.log \
-  env SIM_REST_URL=http://127.0.0.1:8080 SIM_USER_ID=1000 SIM_ASSETS=spot \
+  env SIM_REST_URL=http://127.0.0.1:8080 SIM_SPOT_USER_ID=1001 SIM_ASSETS=spot \
   SIM_TRADING_ENABLED=true SIM_SPOT_TARGET=xauusd SIM_SPOT_SIZE=1 \
   SIM_INTERVAL_MS=1500 SIM_ORDER_WAIT_MS=2000 RUST_LOG=info \
   ./target/debug/trade_sim &
 PIDS+=("$!")
 
 supervise options-mm options-mm.log \
-  env OPTIONS_REST_URL=http://127.0.0.1:8080 OPTIONS_USER_ID=9003 \
+  env OPTIONS_REST_URL=http://127.0.0.1:8080 OPTIONS_USER_ID=4 \
   OPTIONS_UNDERLYING=QQQ OPTIONS_EXPIRIES=1798156800000,1797454800000 \
   OPTIONS_EXPIRY_CUTOFF_SECS=300 OPTIONS_TRADING_ENABLED=true OPTIONS_EDGE_BPS=30 \
   OPTIONS_ORDER_SIZE=1 OPTIONS_MAX_POSITION=2 OPTIONS_LEVERAGE=5 \

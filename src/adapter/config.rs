@@ -14,6 +14,11 @@ pub struct DemoClientConfig {
     /// Optional leverage forwarded with perpetual placements (None keeps the
     /// venue default). Spot orders never send leverage.
     pub leverage: Option<u32>,
+    /// Nautilus strategy order-id tag owned by this client instance when
+    /// multiple strategies share a venue account (for example the perpetual
+    /// maker `001` and scalper `002` on account 2). Used to scope stale/orphan
+    /// sweeps so one strategy never cancels the other's orders.
+    pub maker_order_tag: Option<String>,
     pub reference_price: ReferencePrice,
 }
 
@@ -25,6 +30,7 @@ impl DemoClientConfig {
             trading_enabled,
             perpetual,
             leverage: None,
+            maker_order_tag: None,
             reference_price: ReferencePrice::new(std::time::Duration::from_secs(15)),
         }
     }

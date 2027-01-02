@@ -720,6 +720,22 @@ pub fn is_maker_owned_client_id(client_order_id: Option<&str>) -> bool {
         .is_some_and(|id| id.starts_with("O-"))
 }
 
+/// Extracts the strategy order tag from a Nautilus-generated maker client
+/// order id (`O-YYYYMMDD-HHMMSS-<trader-tag>-<strategy-tag>-<count>`).
+pub fn maker_strategy_tag(client_order_id: Option<&str>) -> Option<&str> {
+    let id = client_order_id?.trim();
+    if !id.starts_with("O-") {
+        return None;
+    }
+    let mut parts = id.rsplit('-');
+    parts.next()?; // sequence count
+    parts.next() // strategy order tag
+}
+
+pub fn is_maker_owned_client_id_for_tag(client_order_id: Option<&str>, strategy_tag: &str) -> bool {
+    maker_strategy_tag(client_order_id).is_some_and(|tag| tag.eq_ignore_ascii_case(strategy_tag))
+}
+
 pub fn normalize_order_side(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "buy" => "Buy".to_string(),
@@ -887,6 +903,23 @@ mod tests {
         assert!(!is_maker_owned_client_id(Some("seq-19")));
         assert!(!is_maker_owned_client_id(Some("shard-sol-buy-1")));
         assert!(!is_maker_owned_client_id(None));
+        assert_eq!(
+            maker_strategy_tag(Some("O-20261229-005631-001-001-1")),
+            Some("001")
+        );
+        assert_eq!(
+            maker_strategy_tag(Some("O-20261229-005631-001-002-7")),
+            Some("002")
+        );
+        assert_eq!(maker_strategy_tag(Some("trade-sim-spot-1-1")), None);
+        assert!(is_maker_owned_client_id_for_tag(
+            Some("O-20261229-005631-001-002-7"),
+            "002"
+        ));
+        assert!(!is_maker_owned_client_id_for_tag(
+            Some("O-20261229-005631-001-001-1"),
+            "002"
+        ));
     }
 
     #[test]
